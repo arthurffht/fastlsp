@@ -1,0 +1,57 @@
+[package]
+name = "fastlsp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Arthur S. Santos"]
+repository = "https://github.com/arthurffht/fastlsp"
+description = "Persistent, sub-50ms polyglot LSP daemon and MCP server for AI coding agents."
+keywords = ["lsp", "mcp", "daemon", "language-server", "cli"]
+categories = ["development-tools", "command-line-utilities"]
+readme = "README.md"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+notify = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+toml_edit = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

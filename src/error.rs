@@ -1,0 +1,54 @@
+use thiserror::Error;
+
+/// Unified error type for `fastlsp` core subsystems.
+#[derive(Debug, Error)]
+pub enum FastLspError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("frame size {size} bytes exceeds maximum limit of {limit} bytes")]
+    FrameTooLarge { size: usize, limit: usize },
+
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("daemon version skew: daemon(proto={daemon_protocol}, ver={daemon_version}) vs client(proto={client_protocol}, ver={client_version})")]
+    VersionSkew {
+        daemon_protocol: u32,
+        daemon_version: String,
+        client_protocol: u32,
+        client_version: String,
+    },
+
+    #[error("IPC permission denied (sandbox fallback required): {0}")]
+    SandboxFallback(String),
+
+    #[error("security policy violation: {0}")]
+    SecurityPolicy(String),
+
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    #[error("unsupported language for path: {0}")]
+    LanguageUnsupported(String),
+
+    #[error("no language server binary found for {language}; tried: {}", tried.join(", "))]
+    ServerNotFound {
+        language: String,
+        tried: Vec<String>,
+    },
+
+    #[error("LSP server error ({code}): {message}")]
+    LspRpc { code: i64, message: String },
+
+    #[error("operation timed out: {0}")]
+    Timeout(String),
+
+    #[error("daemon unavailable: {0}")]
+    DaemonUnavailable(String),
+}
+
+pub type Result<T> = std::result::Result<T, FastLspError>;

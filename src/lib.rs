@@ -1,0 +1,11 @@
+pub mod cli;
+pub mod daemon;
+pub mod error;
+pub mod ipc;
+pub mod lsp;
+
+/// Wire protocol version between the CLI/MCP shim and the persistent daemon.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Semantic version of this `fastlsp` binary.
+pub const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");

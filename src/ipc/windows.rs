@@ -1,0 +1,380 @@
+use std::ffi::c_void;
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::ptr;
+use std::time::Duration;
+
+use tokio::net::windows::named_pipe::{
+    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+};
+use tokio::time::sleep;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_BUSY, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
+    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE,
+};
+
+use crate::error::{FastLspError, Result};
+use crate::ipc::{is_sandbox_permission_error, user_scope_hash};
+
+/// Returns the user-scoped Windows Named Pipe path: `\\.\pipe\fastlsp-<user-hash>`.
+pub fn pipe_name() -> String {
+    format!(r"\\.\pipe\fastlsp-{}", user_scope_hash())
+}
+
+/// RAII wrapper holding a Windows `SECURITY_DESCRIPTOR` allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+struct UserOnlySecurityDescriptor {
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+impl UserOnlySecurityDescriptor {
+    /// Builds a DACL granting full access (`GA`) exclusively to the current user's SID:
+    /// `D:P(A;;GA;;;<USER_SID>)`.
+    fn current_user_only() -> Result<Self> {
+        let sid_str = current_user_sid_string()?;
+        let sddl = format!("D:P(A;;GA;;;{sid_str})");
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and `sd` is a valid out pointer.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(FastLspError::Io(io::Error::last_os_error()));
+        }
+
+        Ok(Self { sd })
+    }
+
+    fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.sd,
+            bInheritHandle: FALSE,
+        }
+    }
+}
+
+impl Drop for UserOnlySecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            // SAFETY: `self.sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                LocalFree(self.sd);
+            }
+            self.sd = ptr::null_mut();
+        }
+    }
+}
+
+fn current_user_sid_string() -> Result<String> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: Queries the current process access token with `TOKEN_QUERY`.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 || token.is_null() {
+        return Err(FastLspError::Io(io::Error::last_os_error()));
+    }
+
+    let result = read_token_user_sid(token);
+    // SAFETY: `token` is a valid handle returned by `OpenProcessToken`.
+    unsafe {
+        CloseHandle(token);
+    }
+    result
+}
+
+fn read_token_user_sid(token: HANDLE) -> Result<String> {
+    let mut needed: u32 = 0;
+    // SAFETY: First call queries required buffer size.
+    unsafe {
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(FastLspError::Io(io::Error::last_os_error()));
+    }
+
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: `buffer` has size `needed` bytes as requested by Windows.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast::<c_void>(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(FastLspError::Io(io::Error::last_os_error()));
+    }
+
+    // SAFETY: `buffer` contains a valid `TOKEN_USER` structure populated by `GetTokenInformation`.
+    let token_user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_wide: *mut u16 = ptr::null_mut();
+    // SAFETY: `token_user.User.Sid` is valid while `buffer` is alive.
+    let converted = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) };
+    if converted == 0 || sid_wide.is_null() {
+        return Err(FastLspError::Io(io::Error::last_os_error()));
+    }
+
+    // SAFETY: `sid_wide` is a NUL-terminated UTF-16 string allocated by Windows.
+    let sid_string = unsafe {
+        let mut len = 0usize;
+        while *sid_wide.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(sid_wide, len);
+        let s = String::from_utf16_lossy(slice);
+        LocalFree(sid_wide.cast::<c_void>());
+        s
+    };
+
+    Ok(sid_string)
+}
+
+/// Creates a Named Pipe server instance secured by a user-only DACL.
+pub fn create_pipe_server(first_instance: bool) -> Result<NamedPipeServer> {
+    let sd = UserOnlySecurityDescriptor::current_user_only()?;
+    let mut sa = sd.security_attributes();
+    let name = pipe_name();
+
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first_instance)
+        .reject_remote_clients(true);
+
+    // SAFETY: `sa` points to a valid `SECURITY_ATTRIBUTES` with a live `SECURITY_DESCRIPTOR`
+    // for the duration of the synchronous `CreateNamedPipeW` call.
+    let server = unsafe {
+        opts.create_with_security_attributes_raw(
+            &name,
+            (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+        )
+    };
+
+    match server {
+        Ok(pipe) => Ok(pipe),
+        Err(err) if is_sandbox_permission_error(&err) => {
+            Err(FastLspError::SandboxFallback(err.to_string()))
+        }
+        Err(err) => Err(FastLspError::Io(err)),
+    }
+}
+
+/// Connects a CLI shim client to the user-scoped Named Pipe, retrying briefly on `ERROR_PIPE_BUSY`.
+pub async fn connect_pipe_client() -> Result<NamedPipeClient> {
+    let name = pipe_name();
+    for _ in 0..20 {
+        match ClientOptions::new().open(&name) {
+            Ok(client) => return Ok(client),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                sleep(Duration::from_millis(25)).await;
+            }
+            Err(err) if is_sandbox_permission_error(&err) => {
+                return Err(FastLspError::SandboxFallback(err.to_string()));
+            }
+            Err(err) => return Err(FastLspError::Io(err)),
+        }
+    }
+
+    Err(FastLspError::DaemonUnavailable(format!(
+        "named pipe '{name}' remained busy"
+    )))
+}
+
+/// Atomic Win32 named mutex serializing daemon startup across concurrent CLI invocations.
+pub struct StartupMutex {
+    handle: HANDLE,
+}
+
+// SAFETY: Win32 mutex handles can be owned and closed cleanly across threads when released by owner.
+unsafe impl Send for StartupMutex {}
+
+impl StartupMutex {
+    pub fn acquire() -> Result<Self> {
+        let mutex_name = format!("Local\\fastlsp-startup-{}", user_scope_hash());
+        let wide: Vec<u16> = mutex_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+        let handle = unsafe { CreateMutexW(ptr::null(), FALSE, wide.as_ptr()) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            if is_sandbox_permission_error(&err) {
+                return Err(FastLspError::SandboxFallback(err.to_string()));
+            }
+            return Err(FastLspError::Io(err));
+        }
+
+        // SAFETY: `handle` is a valid mutex handle.
+        unsafe {
+            WaitForSingleObject(handle, INFINITE);
+        }
+
+        Ok(Self { handle })
+    }
+}
+
+impl Drop for StartupMutex {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.handle` is owned by this RAII guard.
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so every
+/// spawned child language server terminates automatically if the daemon exits or crashes.
+pub struct ChildJobObject {
+    handle: HANDLE,
+}
+
+// SAFETY: Job object handles are kernel objects safe to use across threads.
+unsafe impl Send for ChildJobObject {}
+unsafe impl Sync for ChildJobObject {}
+
+impl ChildJobObject {
+    pub fn create() -> Result<Self> {
+        // SAFETY: Creates an unnamed Job Object with default security attributes.
+        let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(FastLspError::Io(io::Error::last_os_error()));
+        }
+
+        // SAFETY: Zero-initialized `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is valid for Win32.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        // SAFETY: `handle` is valid and `info` matches `JobObjectExtendedLimitInformation`.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: Close handle before returning error.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(FastLspError::Io(err));
+        }
+
+        Ok(Self { handle })
+    }
+
+    /// Assigns a spawned child process PID into this Job Object.
+    pub fn assign_pid(&self, pid: u32) -> Result<()> {
+        // SAFETY: Opens target child process with rights required by `AssignProcessToJobObject`.
+        let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid) };
+        if proc_handle.is_null() {
+            return Err(FastLspError::Io(io::Error::last_os_error()));
+        }
+
+        // SAFETY: Both handles are valid Win32 kernel handles.
+        let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+        let last_err = if ok == 0 {
+            // SAFETY: Reads thread-local Win32 error code immediately after failure.
+            Some(unsafe { GetLastError() })
+        } else {
+            None
+        };
+
+        // SAFETY: Close temporary process handle.
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+
+        if let Some(code) = last_err {
+            return Err(FastLspError::Io(io::Error::from_raw_os_error(code as i32)));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ChildJobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            // SAFETY: Closing the Job Object triggers `KILL_ON_JOB_CLOSE` for all assigned children.
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// Queries the working-set memory (RSS equivalent) in bytes for `pid`.
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    // SAFETY: Opens process with minimal read-only query rights.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
+    if handle.is_null() {
+        return None;
+    }
+
+    // SAFETY: Zero-initialized `PROCESS_MEMORY_COUNTERS` with `cb` set to struct size.
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+
+    // SAFETY: `handle` is valid and `counters` is properly sized.
+    let ok = unsafe { GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
+    // SAFETY: Close process handle.
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if ok != 0 {
+        Some(counters.WorkingSetSize as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_only_dacl_and_job_object_initialize() {
+        let sd = UserOnlySecurityDescriptor::current_user_only().unwrap();
+        let sa = sd.security_attributes();
+        assert!(!sa.lpSecurityDescriptor.is_null());
+
+        let job = ChildJobObject::create().unwrap();
+        drop(job);
+
+        let rss = process_rss_bytes(std::process::id()).unwrap();
+        assert!(rss > 0);
+    }
+}
