@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.arthurffht/fastlsp",
+  "title": "fastlsp",
+  "description": "Persistent, sub-10ms polyglot LSP daemon and 4-tool MCP server for code intelligence.",
+  "version": "0.1.0",
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/arthurffht/fastlsp"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "fastlsp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isFixed": true,
+          "description": "Start the fastlsp MCP JSON-RPC 2.0 stdio server."
+        }
+      ]
+    }
+  ]
+}

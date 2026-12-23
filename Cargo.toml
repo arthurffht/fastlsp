@@ -5,10 +5,15 @@ edition = "2021"
 license = "MIT"
 authors = ["Arthur S. Santos"]
 repository = "https://github.com/arthurffht/fastlsp"
-description = "Persistent, sub-50ms polyglot LSP daemon and MCP server for AI coding agents."
+description = "Persistent, sub-50ms polyglot LSP daemon and MCP server for coding agents."
 keywords = ["lsp", "mcp", "daemon", "language-server", "cli"]
 categories = ["development-tools", "command-line-utilities"]
 readme = "README.md"
+exclude = [
+    ".github/*",
+    "bench/*",
+    "server.json",
+]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
