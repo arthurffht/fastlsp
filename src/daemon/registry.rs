@@ -420,9 +420,11 @@ fn locate_preset_binary(
     }
 
     // Fallback to system PATH using native PATHEXT resolution (no `cmd /c`).
-    if let Some(exe) = resolve_in_path(preset.binary_name) {
-        if preset.id == "rust-analyzer" && is_broken_rustup_proxy(&exe) {
-            return None;
+    // Scan every PATH entry so a broken rustup proxy earlier in PATH does not
+    // shadow a working `rust-analyzer` binary later in PATH.
+    for exe in resolve_all_in_path(preset.binary_name) {
+        if preset.id == "rust-analyzer" && !is_runnable_rust_analyzer(&exe) {
+            continue;
         }
         return Some(ResolvedServer {
             preset_id: preset.id.to_string(),
@@ -435,40 +437,47 @@ fn locate_preset_binary(
     None
 }
 
-/// Detects rustup's stub proxy in `~/.cargo/bin/rust-analyzer` when the `rust-analyzer`
-/// rustup component is not actually installed for the active toolchain.
-fn is_broken_rustup_proxy(exe: &Path) -> bool {
-    let in_cargo_bin = exe
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == "bin")
-        && exe
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n == ".cargo");
-    if !in_cargo_bin {
-        return false;
-    }
-
-    !std::process::Command::new(exe)
+/// Verifies that a discovered `rust-analyzer` executable is genuinely installed
+/// and runnable rather than an unpopulated `rustup` proxy shim (which may live
+/// in `~/.cargo/bin`, Homebrew's `opt/rustup/bin`, or a custom `CARGO_HOME`).
+pub fn is_runnable_rust_analyzer(exe: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(exe)
         .arg("--version")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .output()
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    is_valid_rust_analyzer_version_output(output.status.success(), &stdout, &stderr)
 }
 
-/// Probes `PATH` directories for `binary_name` without spawning any shell.
+fn is_valid_rust_analyzer_version_output(success: bool, stdout: &str, stderr: &str) -> bool {
+    if !success || stdout.trim().is_empty() {
+        return false;
+    }
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    !combined.contains("unknown binary") && !combined.contains("not installed")
+}
+
+/// Probes `PATH` directories for the first matching `binary_name` without spawning any shell.
 pub fn resolve_in_path(binary_name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
+    resolve_all_in_path(binary_name).into_iter().next()
+}
+
+/// Probes all `PATH` directories for matching `binary_name` executables in order.
+pub fn resolve_all_in_path(binary_name: &str) -> Vec<PathBuf> {
+    let Some(path_var) = env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
     for dir in env::split_paths(&path_var) {
         if let Some(found) = find_executable_in_dir(&dir, binary_name) {
-            return Some(found);
+            matches.push(found);
         }
     }
-    None
+    matches
 }
 
 /// Probes a single directory for an executable using native Windows `PATHEXT`
@@ -684,5 +693,30 @@ typescript = "vtsls"
             cfg.preferred_presets.get("python").map(String::as_str),
             Some("basedpyright")
         );
+    }
+
+    #[test]
+    fn validates_rust_analyzer_version_output_against_rustup_proxies() {
+        assert!(is_valid_rust_analyzer_version_output(
+            true,
+            "rust-analyzer 1.100.1 (20ddd0171 2026-11-25)\n",
+            ""
+        ));
+        assert!(!is_valid_rust_analyzer_version_output(
+            false,
+            "",
+            "error: Unknown binary 'rust-analyzer' in official toolchain 'stable'.\n"
+        ));
+        assert!(!is_valid_rust_analyzer_version_output(
+            true,
+            "",
+            "error: component 'rust-analyzer' is not installed\n"
+        ));
+        assert!(!is_valid_rust_analyzer_version_output(
+            true,
+            "error: 'rust-analyzer' is not installed for the toolchain 'stable'\n",
+            ""
+        ));
+        assert!(!is_valid_rust_analyzer_version_output(true, "   \n", ""));
     }
 }

@@ -2,10 +2,63 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
+
+/// Serializes integration tests that interact with the user-scoped background
+/// daemon and guarantees the daemon is stopped cleanly on Drop so no orphan
+/// process remains in CI runners.
+static DAEMON_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct DaemonTestGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl DaemonTestGuard {
+    fn acquire() -> Self {
+        let lock = DAEMON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for DaemonTestGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(fastlsp_bin())
+            .args(["daemon", "--stop"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        // Wait briefly for the daemon process to finish cleanup so neither subsequent
+        // tests nor CI runner teardown encounter a still-exiting daemon process.
+        for _ in 0..20 {
+            let Ok(out) = Command::new(fastlsp_bin())
+                .args(["daemon", "--status", "--json"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                break;
+            };
+            let still_running = serde_json::from_slice::<Value>(&out.stdout)
+                .ok()
+                .and_then(|v| v.get("running").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !still_running {
+                // Allow a brief grace period for child LSP teardown and OS process exit.
+                std::thread::sleep(Duration::from_millis(150));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
 
 fn fastlsp_bin() -> &'static str {
     env!("CARGO_BIN_EXE_fastlsp")
@@ -217,6 +270,7 @@ fn mcp_stderr_unconsumed_pipe_never_deadlocks() {
 
 #[test]
 fn hook_clean_file_emits_zero_bytes_and_exits_zero() {
+    let _daemon_guard = DaemonTestGuard::acquire();
     let tmp = TempDir::new().expect("create temp dir");
     let clean_rs = tmp.path().join("clean.rs");
     fs::write(&clean_rs, "pub fn answer() -> u32 {\n    42\n}\n").expect("write clean file");
@@ -434,13 +488,23 @@ approval = \"auto\"
 
 #[test]
 fn live_rust_analyzer_end_to_end_when_available() {
+    let _daemon_guard = DaemonTestGuard::acquire();
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let servers = fastlsp::daemon::registry::detect_installed_servers(Some(manifest_dir));
-    let ra_ready = servers
+    let ra_path = servers
         .iter()
-        .any(|s| s.preset_id == "rust-analyzer" && s.installed);
-    if !ra_ready {
+        .find(|s| s.preset_id == "rust-analyzer" && s.installed)
+        .and_then(|s| s.resolved_path.as_ref());
+
+    let Some(ra_exe) = ra_path else {
         eprintln!("skipping live rust-analyzer e2e test: rust-analyzer not installed");
+        return;
+    };
+    if !fastlsp::daemon::registry::is_runnable_rust_analyzer(ra_exe) {
+        eprintln!(
+            "skipping live rust-analyzer e2e test: '{}' failed --version check",
+            ra_exe.display()
+        );
         return;
     }
 
