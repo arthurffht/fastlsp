@@ -29,11 +29,11 @@ jobs:
             ext: .zip
             bin: fastlsp.exe
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: .tar.gz
             bin: fastlsp
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             ext: .tar.gz
             bin: fastlsp
           - target: x86_64-unknown-linux-musl

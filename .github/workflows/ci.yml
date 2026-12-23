@@ -31,7 +31,7 @@ jobs:
           - ubuntu-24.04
           - windows-latest
           - windows-11-arm
-          - macos-14
+          - macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository

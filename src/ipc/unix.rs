@@ -99,6 +99,7 @@ impl StartupLock {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
         {
             Ok(f) => f,
