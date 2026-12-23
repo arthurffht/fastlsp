@@ -421,6 +421,9 @@ fn locate_preset_binary(
 
     // Fallback to system PATH using native PATHEXT resolution (no `cmd /c`).
     if let Some(exe) = resolve_in_path(preset.binary_name) {
+        if preset.id == "rust-analyzer" && is_broken_rustup_proxy(&exe) {
+            return None;
+        }
         return Some(ResolvedServer {
             preset_id: preset.id.to_string(),
             executable: exe,
@@ -430,6 +433,31 @@ fn locate_preset_binary(
     }
 
     None
+}
+
+/// Detects rustup's stub proxy in `~/.cargo/bin/rust-analyzer` when the `rust-analyzer`
+/// rustup component is not actually installed for the active toolchain.
+fn is_broken_rustup_proxy(exe: &Path) -> bool {
+    let in_cargo_bin = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "bin")
+        && exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == ".cargo");
+    if !in_cargo_bin {
+        return false;
+    }
+
+    !std::process::Command::new(exe)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Probes `PATH` directories for `binary_name` without spawning any shell.

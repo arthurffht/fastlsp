@@ -1,8 +1,12 @@
+pub mod bench;
 pub mod cli;
 pub mod daemon;
 pub mod error;
+pub mod install;
 pub mod ipc;
 pub mod lsp;
+pub mod mcp;
+pub mod tools;
 
 /// Wire protocol version between the CLI/MCP shim and the persistent daemon.
 pub const PROTOCOL_VERSION: u32 = 1;

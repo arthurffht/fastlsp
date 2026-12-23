@@ -25,9 +25,9 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
-    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_TERMINATE,
+    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
+    WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTUPINFOW,
 };
 
 use crate::error::{FastLspError, Result};
@@ -333,6 +333,54 @@ impl Drop for ChildJobObject {
             self.handle = ptr::null_mut();
         }
     }
+}
+
+/// Spawns the background daemon completely detached with `bInheritHandles = FALSE`.
+///
+/// Avoiding handle inheritance guarantees that parent callers capturing `stdout`/`stderr`
+/// (such as `fastlsp hook`, editors, or `Command::output()`) never hang waiting for the
+/// long-lived background daemon to close inherited pipe descriptors.
+pub fn spawn_detached_daemon(exe: &std::path::Path) -> Result<()> {
+    let exe_str = exe.to_string_lossy();
+    let app_wide: Vec<u16> = exe_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let cmdline = format!("\"{exe_str}\" daemon --foreground");
+    let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: Zero-initialized Win32 `STARTUPINFOW` with `cb` populated.
+    let mut si: STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    // SAFETY: Zero-initialized output `PROCESS_INFORMATION`.
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+
+    // SAFETY: `app_wide` and `cmd_wide` are NUL-terminated UTF-16 buffers; `bInheritHandles` is `FALSE`.
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            FALSE,
+            DETACHED_PROCESS | CREATE_NO_WINDOW,
+            ptr::null(),
+            ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(FastLspError::Io(io::Error::last_os_error()));
+    }
+
+    // SAFETY: Handles returned by `CreateProcessW` are owned by the caller and closed immediately.
+    unsafe {
+        if !pi.hThread.is_null() {
+            CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.is_null() {
+            CloseHandle(pi.hProcess);
+        }
+    }
+    Ok(())
 }
 
 /// Queries the working-set memory (RSS equivalent) in bytes for `pid`.

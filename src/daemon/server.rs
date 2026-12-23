@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -492,6 +491,7 @@ impl DaemonState {
 
         Ok(json!({
             "pid": std::process::id(),
+            "rss_bytes": process_rss_bytes(std::process::id()),
             "binary_version": crate::BINARY_VERSION,
             "protocol_version": crate::PROTOCOL_VERSION,
             "uptime_secs": self.started_at.elapsed().as_secs(),
@@ -505,6 +505,10 @@ impl DaemonState {
 
     async fn rpc_check(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
+        let workspace_wide = params
+            .get("workspace_wide")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let path = PathBuf::from(file);
         let (client, uri, _content) = self.ensure_synced_file(&path).await?;
 
@@ -513,11 +517,16 @@ impl DaemonState {
             sleep(Duration::from_millis(80)).await;
         }
 
+        let target_uri = if workspace_wide {
+            None
+        } else {
+            Some(uri.as_str())
+        };
         let summary = client
             .diagnostics_store()
             .lock()
             .map_err(|_| FastLspError::Protocol("diagnostics store lock poisoned".to_string()))?
-            .query(Some(&uri), MAX_DIAGNOSTICS_CAP);
+            .query(target_uri, MAX_DIAGNOSTICS_CAP);
 
         Ok(serde_json::to_value(summary)?)
     }
@@ -525,7 +534,11 @@ impl DaemonState {
     async fn rpc_impact(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
         let symbol = required_str_param(params, "symbol")?;
-        let line_hint = params.get("line").and_then(Value::as_u64).map(|v| v as u32);
+        let line_hint = params
+            .get("line_hint")
+            .or_else(|| params.get("line"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
         let path = PathBuf::from(file);
 
         let (client, uri, content) = self.ensure_synced_file(&path).await?;
@@ -549,7 +562,11 @@ impl DaemonState {
     async fn rpc_context(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
         let symbol = required_str_param(params, "symbol")?;
-        let line_hint = params.get("line").and_then(Value::as_u64).map(|v| v as u32);
+        let line_hint = params
+            .get("line_hint")
+            .or_else(|| params.get("line"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
         let path = PathBuf::from(file);
 
         let (client, uri, content) = self.ensure_synced_file(&path).await?;
@@ -792,6 +809,33 @@ async fn run_platform_accept_loop(
     Ok(())
 }
 
+/// Sends a single RPC request over IPC to the persistent daemon without invoking
+/// a one-shot in-process fallback on `SandboxFallback`.
+///
+/// Long-lived processes (such as `fastlsp mcp`) use this so they can maintain a
+/// warm single-workspace in-process `DaemonState` if OS sandboxing blocks IPC.
+pub async fn send_daemon_request_ipc_only(
+    method: &str,
+    params: Value,
+    auto_start: bool,
+) -> Result<Value> {
+    match send_over_ipc(method, params.clone()).await {
+        Ok(val) => Ok(val),
+        Err(FastLspError::SandboxFallback(msg)) => Err(FastLspError::SandboxFallback(msg)),
+        Err(FastLspError::VersionSkew { .. }) if auto_start => {
+            // Wait briefly for the outdated daemon to finish graceful shutdown, then respawn.
+            sleep(Duration::from_millis(200)).await;
+            ensure_daemon_started().await?;
+            send_over_ipc(method, params).await
+        }
+        Err(_) if auto_start => {
+            ensure_daemon_started().await?;
+            send_over_ipc(method, params).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Sends a single RPC request from the thin CLI shim to the persistent daemon.
 ///
 /// Automatically handles:
@@ -799,22 +843,9 @@ async fn run_platform_accept_loop(
 /// - Graceful daemon restart and retry on protocol/binary version skew.
 /// - Transparent in-process sandbox fallback if IPC returns `EACCES` / `EPERM` / `ERROR_ACCESS_DENIED`.
 pub async fn send_daemon_request(method: &str, params: Value, auto_start: bool) -> Result<Value> {
-    match send_over_ipc(method, params.clone()).await {
+    match send_daemon_request_ipc_only(method, params.clone(), auto_start).await {
         Ok(val) => Ok(val),
         Err(FastLspError::SandboxFallback(_)) => execute_in_process_fallback(method, params).await,
-        Err(FastLspError::VersionSkew { .. }) if auto_start => {
-            // Wait briefly for the outdated daemon to finish graceful shutdown, then respawn.
-            sleep(Duration::from_millis(200)).await;
-            ensure_daemon_started().await?;
-            send_over_ipc(method, params).await
-        }
-        Err(_) if auto_start => match ensure_daemon_started().await {
-            Ok(()) => send_over_ipc(method, params).await,
-            Err(FastLspError::SandboxFallback(_)) => {
-                execute_in_process_fallback(method, params).await
-            }
-            Err(err) => Err(err),
-        },
         Err(err) => Err(err),
     }
 }
@@ -877,21 +908,20 @@ async fn ensure_daemon_started() -> Result<()> {
     }
 
     let exe = std::env::current_exe()?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["daemon", "--foreground"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        crate::ipc::windows::spawn_detached_daemon(&exe)?;
     }
-
-    cmd.spawn()?;
+    #[cfg(not(windows))]
+    {
+        use std::process::Stdio;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["daemon", "--foreground"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()?;
+    }
 
     for _ in 0..40 {
         sleep(Duration::from_millis(50)).await;

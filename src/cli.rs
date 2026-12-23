@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::bench::local::{format_bench_table, run_local_bench};
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{
     default_global_config_path, detect_installed_servers, ServerDetection,
@@ -11,9 +12,19 @@ use crate::daemon::registry::{
 use crate::daemon::server::{
     query_daemon_status_if_running, run_foreground_daemon, send_daemon_request, DaemonConfig,
 };
-use crate::error::Result;
+use crate::error::{FastLspError, Result};
+use crate::install::{
+    format_install_reports, print_config_snippet, run_install, ClientTarget, InstallOptions,
+    PrintConfigFormat,
+};
 use crate::ipc::ipc_endpoint_display;
-use crate::lsp::diagnostics::DiagnosticsSummary;
+use crate::mcp::stdio::run_mcp_stdio;
+use crate::tools::check::{execute_check, format_check_text};
+use crate::tools::context::{execute_context, format_context_text};
+use crate::tools::hook::execute_hook;
+use crate::tools::impact::{execute_impact, format_impact_text};
+use crate::tools::outline::{execute_outline, format_outline_text};
+use crate::tools::ToolBackend;
 
 /// Persistent, sub-50ms polyglot LSP daemon and MCP server.
 #[derive(Debug, Parser)]
@@ -25,35 +36,35 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Start the MCP stdio server (Phase 2).
+    /// Start the MCP JSON-RPC 2.0 stdio server.
     Mcp,
 
     /// Manage the persistent background LSP daemon.
     Daemon(DaemonArgs),
 
-    /// Retrieve prioritized diagnostics for a file (capped to top 20).
+    /// Retrieve prioritized diagnostics for a file or directory (capped to top 20).
     Check(CheckArgs),
 
-    /// Find references and call-site impact for a symbol.
+    /// Find references and call-site impact for a symbol (capped to 30).
     Impact(SymbolQueryArgs),
 
     /// Inspect hover signature, definition, and surrounding context for a symbol.
     Context(SymbolQueryArgs),
 
-    /// List compact document symbols for a file.
+    /// List compact document symbols and line ranges for a file.
     Outline(OutlineArgs),
 
-    /// Editor / agent lifecycle hook adapter (Phase 2).
-    Hook,
+    /// Post-edit hook emitting zero bytes on clean files or a compact error block.
+    Hook(HookArgs),
 
     /// Diagnose installed language servers, IPC channel, and environment health.
     Doctor(DoctorArgs),
 
-    /// Run reproducible warm vs. cold latency benchmarks (Phase 2).
-    Bench,
+    /// Run local cold CLI vs. warm fastlsp latency and footprint benchmarks.
+    Bench(BenchArgs),
 
-    /// Guided language server and client installation helper (Phase 2).
-    Install,
+    /// Configure Tier-1 MCP clients with lossless edits, backups, and optional rules.
+    Install(InstallArgs),
 }
 
 #[derive(Debug, Args)]
@@ -77,8 +88,8 @@ pub struct DaemonArgs {
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
-    /// Path to the source file to check.
-    pub file: PathBuf,
+    /// Optional path to a source file or directory (defaults to current working directory).
+    pub path: Option<PathBuf>,
 
     /// Output structured JSON.
     #[arg(long)]
@@ -113,10 +124,65 @@ pub struct OutlineArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct HookArgs {
+    /// Path to the edited source file to check.
+    #[arg(long)]
+    pub file: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Output machine-readable JSON report.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Output machine-readable JSON report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ClientArg {
+    Codex,
+    Claude,
+    Antigravity,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PrintFormatArg {
+    Json,
+    Toml,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    /// Target MCP client to configure (codex, claude, antigravity, or all).
+    #[arg(long, value_enum)]
+    pub client: Option<ClientArg>,
+
+    /// Preview planned changes without modifying any files or creating backups.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Cleanly remove the fastlsp MCP server entry and managed rules block.
+    #[arg(long)]
+    pub uninstall: bool,
+
+    /// Inject (or remove with --uninstall) the reversible fastlsp behavioral rules block.
+    #[arg(long)]
+    pub with_rules: bool,
+
+    /// Print a ready-to-paste MCP configuration snippet for other clients.
+    #[arg(long, value_enum)]
+    pub print_config: Option<PrintFormatArg>,
+
+    /// Override the user home directory (primarily for isolated environments and testing).
+    #[arg(long)]
+    pub home: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -140,30 +206,16 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Mcp => run_mcp_stdio().await,
         Commands::Daemon(args) => handle_daemon(args).await,
         Commands::Doctor(args) => handle_doctor(args).await,
         Commands::Check(args) => handle_check(args).await,
         Commands::Impact(args) => handle_impact(args).await,
         Commands::Context(args) => handle_context(args).await,
         Commands::Outline(args) => handle_outline(args).await,
-        Commands::Mcp => {
-            println!("fastlsp mcp: MCP stdio server arrives in Phase 2 (v0.1.0).");
-            Ok(())
-        }
-        Commands::Hook => {
-            println!("fastlsp hook: lifecycle hook adapters arrive in Phase 2 (v0.1.0).");
-            Ok(())
-        }
-        Commands::Bench => {
-            println!("fastlsp bench: reproducible latency benchmarks arrive in Phase 2 (v0.1.0).");
-            Ok(())
-        }
-        Commands::Install => {
-            println!(
-                "fastlsp install: guided language server installer arrives in Phase 2 (v0.1.0)."
-            );
-            Ok(())
-        }
+        Commands::Hook(args) => execute_hook(&args.file).await,
+        Commands::Bench(args) => handle_bench(args).await,
+        Commands::Install(args) => handle_install(args),
     }
 }
 
@@ -309,85 +361,95 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
 }
 
 async fn handle_check(args: CheckArgs) -> Result<()> {
-    let abs = std::fs::canonicalize(&args.file)?;
-    let resp = send_daemon_request(
-        "lsp/check",
-        json!({ "file": abs.display().to_string() }),
-        true,
-    )
-    .await?;
-
+    let backend = ToolBackend::cli();
+    let summary = execute_check(&backend, args.path.as_deref()).await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());
     }
-
-    let summary: DiagnosticsSummary = serde_json::from_value(resp)?;
-    if summary.diagnostics.is_empty() {
-        println!("No diagnostics.");
-        return Ok(());
-    }
-
-    for diag in &summary.diagnostics {
-        println!(
-            "[{}] {}:{}:{} {}",
-            diag.severity.label(),
-            diag.uri,
-            diag.range.start.line + 1,
-            diag.range.start.character + 1,
-            diag.message
-        );
-    }
-    if let Some(notice) = summary.overflow_notice {
-        println!("{notice}");
-    }
+    let cwd = std::env::current_dir().ok();
+    println!("{}", format_check_text(&summary, cwd.as_deref()));
     Ok(())
 }
 
 async fn handle_impact(args: SymbolQueryArgs) -> Result<()> {
-    let abs = std::fs::canonicalize(&args.file)?;
-    let resp = send_daemon_request(
-        "lsp/impact",
-        json!({
-            "file": abs.display().to_string(),
-            "symbol": args.symbol,
-            "line": args.line
-        }),
-        true,
-    )
-    .await?;
-
-    println!("{}", serde_json::to_string_pretty(&resp)?);
+    let backend = ToolBackend::cli();
+    let summary = execute_impact(&backend, &args.file, &args.symbol, args.line).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    println!("{}", format_impact_text(&summary));
     Ok(())
 }
 
 async fn handle_context(args: SymbolQueryArgs) -> Result<()> {
-    let abs = std::fs::canonicalize(&args.file)?;
-    let resp = send_daemon_request(
-        "lsp/context",
-        json!({
-            "file": abs.display().to_string(),
-            "symbol": args.symbol,
-            "line": args.line
-        }),
-        true,
-    )
-    .await?;
-
-    println!("{}", serde_json::to_string_pretty(&resp)?);
+    let backend = ToolBackend::cli();
+    let summary = execute_context(&backend, &args.file, &args.symbol, args.line).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    println!("{}", format_context_text(&summary));
     Ok(())
 }
 
 async fn handle_outline(args: OutlineArgs) -> Result<()> {
-    let abs = std::fs::canonicalize(&args.file)?;
-    let resp = send_daemon_request(
-        "lsp/outline",
-        json!({ "file": abs.display().to_string() }),
-        true,
-    )
-    .await?;
+    let backend = ToolBackend::cli();
+    let summary = execute_outline(&backend, &args.file).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    println!("{}", format_outline_text(&summary));
+    Ok(())
+}
 
-    println!("{}", serde_json::to_string_pretty(&resp)?);
+async fn handle_bench(args: BenchArgs) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let report = run_local_bench(&cwd).await?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!("{}", format_bench_table(&report));
+    Ok(())
+}
+
+fn handle_install(args: InstallArgs) -> Result<()> {
+    if let Some(fmt) = args.print_config {
+        let format = match fmt {
+            PrintFormatArg::Json => PrintConfigFormat::Json,
+            PrintFormatArg::Toml => PrintConfigFormat::Toml,
+        };
+        println!("{}", print_config_snippet(format));
+        return Ok(());
+    }
+
+    let client = args.client.ok_or_else(|| {
+        FastLspError::Config(
+            "specify --client <codex|claude|antigravity|all> or --print-config <json|toml>"
+                .to_string(),
+        )
+    })?;
+
+    let targets = match client {
+        ClientArg::Codex => vec![ClientTarget::Codex],
+        ClientArg::Claude => vec![ClientTarget::Claude],
+        ClientArg::Antigravity => vec![ClientTarget::Antigravity],
+        ClientArg::All => ClientTarget::ALL.to_vec(),
+    };
+
+    let opts = InstallOptions {
+        targets,
+        dry_run: args.dry_run,
+        uninstall: args.uninstall,
+        with_rules: args.with_rules,
+        home_dir: args.home,
+    };
+
+    let reports = run_install(&opts)?;
+    println!("{}", format_install_reports(&reports, args.dry_run));
     Ok(())
 }
 

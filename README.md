@@ -8,10 +8,22 @@ Persistent, sub-50ms polyglot Language Server Protocol (LSP) daemon and Model Co
 
 `fastlsp` splits execution into two components compiled into one static binary:
 
-1. **Thin CLI / MCP Shim**: Invoked on demand (`fastlsp check`, `fastlsp impact`, `fastlsp context`, `fastlsp outline`, `fastlsp doctor`). Connects to the persistent local daemon over a user-isolated IPC channel using length-prefixed JSON-RPC framing with automatic startup and protocol-version skew recovery.
+1. **Thin CLI / MCP Shim**: Invoked on demand (`fastlsp mcp`, `fastlsp check`, `fastlsp impact`, `fastlsp context`, `fastlsp outline`, `fastlsp hook`, `fastlsp bench`, `fastlsp install`, `fastlsp doctor`). Connects to the persistent local daemon over a user-isolated IPC channel using length-prefixed JSON-RPC framing with automatic startup, protocol-version skew recovery, and transparent in-process sandbox fallback on `PermissionDenied`.
 2. **Persistent Polyglot Daemon**: Manages long-lived language server instances keyed by `(manifest_root, language)` with nearest-manifest monorepo root resolution, git worktree awareness, disk/watcher document synchronization, LRU workspace eviction (max 3 active workspaces), 15-minute idle TTL shutdown, and per-child RSS watchdog monitoring.
 
-`stdout` is strictly reserved for CLI and MCP payloads; daemon logs write exclusively to rotating log files under `%LOCALAPPDATA%\fastlsp\logs` (Windows) or `~/.cache/fastlsp/logs` (Unix).
+`stdout` is strictly reserved for CLI and MCP payloads; daemon and MCP logs write exclusively to rotating log files under `%LOCALAPPDATA%\fastlsp\logs` (Windows) or `~/.cache/fastlsp/logs` (Unix), keeping `stderr` completely silent during `fastlsp mcp` operation so anonymous pipes never deadlock.
+
+## MCP Server (`fastlsp mcp`)
+
+`fastlsp mcp` implements JSON-RPC 2.0 over newline-delimited stdio:
+
+- Responds to `initialize` in `<20 ms` without waiting for any language server to spawn or warm up.
+- Answers `resources/list`, `resources/templates/list`, `prompts/list`, and `ping` cleanly (zero `-32601` errors).
+- Exposes exactly **4 compact tools** (`<1,600` chars / `<400` tokens total schema):
+  - `check`: prioritized diagnostics (`Error` > `Warning` > `Info` > `Hint`, target file first, capped at top 20).
+  - `impact`: symbol references and call sites via fuzzy identifier lookup (capped at 30 with per-file counts).
+  - `context`: hover type signature, definition location, and preview via fuzzy identifier lookup.
+  - `outline`: compact hierarchical document symbols and line ranges.
 
 ## Supported Language Servers
 
@@ -47,26 +59,39 @@ Or install directly into your Cargo binary path:
 cargo install --path .
 ```
 
+## Client Installation (`fastlsp install`)
+
+Configure Tier-1 verified MCP clients with automatic `<file>.fastlsp.bak` backups and lossless edits (`toml_edit` for TOML comments, surgical JSON merge for JSON configs):
+
+```bash
+# Install for a single client or all Tier-1 clients (codex, claude, antigravity)
+fastlsp install --client codex --with-rules
+fastlsp install --client claude --with-rules
+fastlsp install --client antigravity --with-rules
+fastlsp install --client all --dry-run
+
+# Cleanly remove fastlsp entry and managed rules block
+fastlsp install --client all --uninstall --with-rules
+
+# Print ready-to-paste snippets for other MCP clients (e.g. cursor)
+fastlsp install --print-config json
+fastlsp install --print-config toml
+```
+
 ## CLI Overview
 
 ```text
+fastlsp mcp                           Start the ultra-fast MCP JSON-RPC 2.0 stdio server
 fastlsp doctor [--json]               Inspect installed language servers, IPC path, and environment
 fastlsp daemon [--foreground]         Manage the persistent background daemon (--status, --stop)
-fastlsp check <file> [--json]         Retrieve prioritized diagnostics (capped to top 20)
-fastlsp impact <file> <symbol>        Find references and call-site impact for a symbol
+fastlsp check [path] [--json]         Retrieve prioritized diagnostics (capped to top 20)
+fastlsp impact <file> <symbol>        Find references and call-site impact (capped to 30)
 fastlsp context <file> <symbol>       Inspect hover signature, definition, and surrounding context
 fastlsp outline <file>                List document symbols in a compact outline
-fastlsp mcp                           Start MCP stdio server (Phase 2)
-fastlsp hook                          Editor / agent lifecycle hook adapter (Phase 2)
-fastlsp bench                         Reproducible warm vs. cold latency benchmarks (Phase 2)
-fastlsp install                       Guided language server & client setup (Phase 2)
+fastlsp hook --file <path>            Post-edit hook (0 bytes on clean files, compact block on errors)
+fastlsp bench [--json]                Measure cold CLI vs. warm fastlsp check latency and RSS
+fastlsp install --client <target>     Configure Tier-1 MCP clients (--dry-run, --uninstall, --with-rules)
 ```
-
-## Roadmap Status
-
-Phase 1 delivers the core persistent daemon, user-isolated Windows/Unix IPC, nearest-manifest monorepo and git worktree resolver, anti-RCE registry, file synchronization, and LSP 3.17 transport/diagnostics engine.
-
-Reproducible `fastlsp bench` latency measurements, the full MCP stdio server (`fastlsp mcp`), and hook/install adapters are arriving in the upcoming `v0.1.0` Phase 2 release.
 
 ## License
 
