@@ -1,0 +1,144 @@
+# Configuration
+
+fastlsp works without a configuration file. Run `fastlsp doctor` to see which language servers it found and which paths it uses.
+
+## MCP clients
+
+### Automatic setup
+
+`fastlsp install` edits the client's own configuration file. It keeps the rest of the file intact and saves a backup next to it as `<file>.fastlsp.bak`.
+
+```bash
+# Show the planned changes without writing anything
+fastlsp install --client claude --with-rules --dry-run
+
+# Apply them
+fastlsp install --client claude --with-rules
+
+# Remove the server entry and the rules block
+fastlsp install --client claude --uninstall --with-rules
+```
+
+| `--client` | MCP configuration | Rules file (`--with-rules`) |
+| --- | --- | --- |
+| `claude` | `~/.claude.json` | `~/.claude/CLAUDE.md` |
+| `codex` | `~/.codex/config.toml` | `~/.codex/AGENTS.md` |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` |
+| `all` | All of the above | All of the above |
+
+`--with-rules` adds a short block, between `<!-- fastlsp:start -->` and `<!-- fastlsp:end -->`, that tells the agent when to use each tool.
+
+### Manual setup
+
+For any other client, print a block and paste it into the client's MCP configuration.
+
+`fastlsp install --print-config json`:
+
+```json
+{
+  "mcpServers": {
+    "fastlsp": {
+      "command": "fastlsp",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`fastlsp install --print-config toml`:
+
+```toml
+[mcp_servers.fastlsp]
+command = "fastlsp"
+args = ["mcp"]
+```
+
+If the client does not inherit your `PATH`, use the absolute path of the binary as `command`.
+
+## Post-edit hook
+
+```bash
+fastlsp hook --file src/lib.rs
+```
+
+The hook prints a compact `[fastlsp]` block when the file has errors. It prints nothing and exits with code 0 when the file has no errors, is not a supported source file, or has no language server installed.
+
+## Language servers
+
+| Language | Servers, in order of preference | Workspace root |
+| --- | --- | --- |
+| TypeScript, JavaScript | `vtsls`, `typescript-language-server` | `tsconfig.json`, `jsconfig.json`, `package.json` |
+| Python | `basedpyright`, `pyright` | `pyproject.toml`, `pyrightconfig.json` |
+| Rust | `rust-analyzer` | `Cargo.toml` |
+| Go | `gopls` | `go.mod` |
+
+fastlsp looks in the project's `.venv` or `venv` (Python) and `node_modules/.bin` (TypeScript, JavaScript) first, then on `PATH`. Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. A server is restarted when the git branch changes.
+
+### Global configuration
+
+Location: `%APPDATA%\fastlsp\config.toml` on Windows, `$XDG_CONFIG_HOME/fastlsp/config.toml` or `~/.config/fastlsp/config.toml` elsewhere.
+
+```toml
+# Preferred server per language: typescript, python, rust or go.
+# "typescript" also covers JavaScript.
+[presets]
+python = "pyright"
+
+# Absolute paths that a repository configuration is allowed to select.
+[security]
+allowlisted_binaries = ["/opt/custom/lsp-server"]
+```
+
+### Repository configuration
+
+A `fastlsp.toml` next to the project manifest can select a built-in server:
+
+```toml
+[servers.python]
+preset = "basedpyright"
+```
+
+It can also set `binary` to an absolute path, but only one listed in your global `allowlisted_binaries`. Anything else is rejected. [SECURITY.md](SECURITY.md#repository-configuration) explains why.
+
+## Daemon
+
+The daemon starts on the first call. You can also control it directly:
+
+```bash
+fastlsp daemon --status
+fastlsp daemon --stop
+```
+
+These limits are built in:
+
+| Limit | Value |
+| --- | --- |
+| Warm workspaces | 3, least recently used is evicted |
+| Idle shutdown | 15 minutes |
+| Memory per language server process | 2 GiB, then the server is stopped |
+
+The memory limit applies to the process fastlsp starts. Some servers run their work in a further child process, which is not counted.
+
+## Stats and dashboard
+
+```bash
+fastlsp stats                      # totals in the terminal
+fastlsp stats --json               # the full ledger
+fastlsp stats --reset              # delete all recorded calls and baselines
+fastlsp ui --port 4747 --no-open   # port 0 picks a free port
+```
+
+The ledger keeps running totals and the last 50 calls.
+
+- **Client** comes from the name an MCP client sends when it connects, or from environment variables and parent processes. Set `FASTLSP_CLIENT` to choose the label yourself.
+- **Tokens saved** covers `outline` and `context` only. It is the size of the file minus the size of the output, divided by 4. A call that returns more than the file counts as zero.
+- **Time saved** needs a baseline. `fastlsp bench` times the CLI checker once for the workspace: `cargo check`, `tsc --noEmit`, `pyright` or `go vet`. Every later call in that workspace, whichever tool it uses, is credited with that time minus its own duration.
+
+## Files
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Ledger | `%LOCALAPPDATA%\fastlsp\stats.json` | `~/Library/Application Support/fastlsp/stats.json` | `$XDG_DATA_HOME/fastlsp/stats.json` or `~/.local/share/fastlsp/stats.json` |
+| Logs | `%LOCALAPPDATA%\fastlsp\logs` | `$XDG_CACHE_HOME/fastlsp/logs` or `~/.cache/fastlsp/logs` | Same as macOS |
+
+`FASTLSP_STATS_PATH` overrides the ledger location.

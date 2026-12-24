@@ -776,7 +776,7 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
     assert!(root_head.contains("Content-Type: text/html; charset=utf-8"));
     assert!(root_head.contains("Cache-Control: no-store"));
     assert!(root_body.contains("<!DOCTYPE html>"));
-    assert!(root_body.contains("Copy Shareable Card"));
+    assert!(root_body.contains("Copy shareable summary"));
 
     // 2. GET /api/stats returns seeded StatsLedger JSON + computed metrics.
     let (stats_head, stats_body) =

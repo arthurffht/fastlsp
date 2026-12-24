@@ -1,0 +1,43 @@
+# Security model
+
+fastlsp runs a background process that starts language servers on behalf of agents and shells. It assumes that a repository you open may be hostile. To report a vulnerability, follow the [security policy](../SECURITY.md).
+
+## Scope
+
+fastlsp decides which executable is started and who can talk to the daemon. It does not sandbox the language server. Some servers run project code while they analyze it: `rust-analyzer`, for example, runs build scripts and procedural macros. Open an untrusted repository with the same care you would take in an editor.
+
+## Repository configuration
+
+A `fastlsp.toml` inside a repository can never introduce a command.
+
+- `cmd`, `exec`, `shell` and `args` are always rejected.
+- `preset` accepts only the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`.
+- `command` and `binary` accept only an absolute path that you have listed in `allowlisted_binaries` in your own global configuration.
+
+Servers are started directly and not through a shell. On Windows, executables are resolved with `PATHEXT` without calling `cmd /c`. Python and TypeScript servers installed inside the project (`.venv`, `node_modules/.bin`) take priority over `PATH`, so a repository that ships those directories also chooses that binary.
+
+## Local IPC
+
+The CLI and MCP server talk to the daemon over a channel limited to the current user.
+
+- **Windows:** a named pipe, `\\.\pipe\fastlsp-<user-hash>`, with an access list that contains only your user SID (`D:P(A;;GA;;;<USER_SID>)`).
+- **Linux and macOS:** a Unix domain socket with mode `0600` in a `0700` directory (`$XDG_RUNTIME_DIR/fastlsp` or `~/.cache/fastlsp`). A file lock serializes startup.
+
+Each connection starts with a version handshake, and a daemon left over from an older version is restarted. If a sandbox denies access to the channel, fastlsp runs the request inside its own process.
+
+## Network
+
+fastlsp sends no telemetry and makes no outbound connections. The language servers it starts are separate programs with their own behavior.
+
+`fastlsp ui` is the only command that opens a TCP port. It binds to `127.0.0.1`, runs until you stop it, and has no authentication. While it runs, other programs on the machine can read the recorded stats, including workspace paths, and reset them. The page loads nothing from other hosts.
+
+## Data on disk
+
+The [stats ledger](CONFIGURATION.md#files) records the tool, client name, workspace path, language, duration and byte counts of each call. It does not record source code, symbol names or tool output. Logs are written to rotating local files.
+
+## Resource limits
+
+- IPC and LSP messages are capped at 64 MB.
+- At most three workspaces stay warm, and idle ones are shut down after 15 minutes.
+- A language server process that passes 2 GiB of memory is stopped.
+- On Windows, language servers belong to a job object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end when the daemon does.
