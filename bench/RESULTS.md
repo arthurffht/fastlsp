@@ -38,6 +38,18 @@ All numbers in this report are measured directly on real hardware using `fastlsp
 | `fastapi` | `fastapi/fastapi` | Python | `7cc661ea2f63568045e62e654fb1f5dc7beabc71` | Linux 6.12 x86_64 | Measured |
 | `zod` | `colinhacks/zod` | TypeScript | `43ef1883df72bf73116cd49c5f9e5be057a6ced1` | Linux 6.12 x86_64 | Measured |
 
+## Whole-Task Benchmark (10-Cycle Agent Loop)
+
+Single-call speedups show peak latency, while a realistic coding session repeats `check → outline → impact` across multiple edit cycles. Measured with `fastlsp 0.4.0` on Linux 6.12 x86_64 using [`bench/whole_task.sh`](whole_task.sh):
+
+| Repository (Commit) | Baseline 10 Cycles (CLI + full read + `git grep`) | Warm `fastlsp` 10 Cycles (`check` + `outline` + `impact`) | One-Time Cold Warmup | Whole-Task Speedup (Warm / Incl. Cold) | Baseline Context (~tokens) | `fastlsp` Context (~tokens) | Token Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fastapi` (`7cc661e`, `pyright`) | 88.70 s (88,704 ms) | **1.41 s** (1,405 ms) | 2.38 s (2,381 ms) | **63.1x** / **23.4x** | 2,082,415 (8.33 MB) | **50,958** (203.8 KB) | **97.6%** |
+| `zod` (`43ef188`, `tsc --noEmit`) | 107.44 s (107,440 ms) | **3.33 s** (3,330 ms) | 0.78 s (780 ms) | **32.3x** / **26.1x** | 1,018,465 (4.07 MB) | **94,971** (379.9 KB) | **90.7%** |
+
+- **Honest trade-offs:** `fastlsp` requires the language's existing LSP server installed locally and pays the normal LSP project-load cold start once per workspace (reported separately above and included in the `Incl. Cold` ratio).
+- **Reproduce:** run [`bench/whole_task.sh`](whole_task.sh) (macOS/Linux) or [`bench/whole_task.ps1`](whole_task.ps1) (Windows) on any repository.
+
 ## 1. Diagnostics Latency: Baseline CLI vs. Warm `fastlsp check`
 
 Two measurement paths are reported for transparency:

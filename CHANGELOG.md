@@ -4,6 +4,19 @@ All notable changes to `fastlsp` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-24
+
+### Added
+
+- **Reproducible Whole-Task Benchmark Suite (`bench/whole_task.sh` & `bench/whole_task.ps1`)**:
+  - Measures 10 consecutive realistic agent coding cycles (`check` + `outline` + `impact`) against baseline CLI checkers + full-file reads + `git grep`, reporting both warm speedup and speedup including the one-time LSP cold start, plus total context token reduction.
+  - Published verified `fastlsp 0.4.0` whole-task results on `fastapi` (88.70s → 1.41s warm, **63.1x** / **23.4x incl. cold start**, **97.6%** fewer tokens) and `zod` (107.44s → 3.33s warm, **32.3x** / **26.1x incl. cold start**, **90.7%** fewer tokens).
+- **Repository Security & Issue Templates**:
+  - Expanded root `SECURITY.md` with supported versions, private GitHub Security Advisories workflow, and threat-model summary.
+  - Added structured `.github/ISSUE_TEMPLATE/bug_report.yml` and `.github/ISSUE_TEMPLATE/language_support.yml`.
+- **Upgraded Real-Execution Benchmark Demo**:
+  - Replaced `assets/demo-bench.gif` with a high-contrast studio-framed real execution recording featuring live running stopwatches across `check`, `outline`, and `impact` vs. `pyright`.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

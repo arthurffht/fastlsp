@@ -1,0 +1,23 @@
+name: Language server request
+description: Request built-in routing and detection for another language server
+labels: ["enhancement"]
+body:
+  - type: input
+    id: language
+    attributes:
+      label: Language & LSP server
+      placeholder: "e.g. Zig (zls), C/C++ (clangd), Elixir (expert)"
+    validations:
+      required: true
+  - type: input
+    id: manifests
+    attributes:
+      label: Workspace root markers
+      placeholder: "e.g. build.zig, compile_commands.json, mix.exs"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Launch command & quirks
+      description: Standard stdio invocation, initializationOptions, or workspace indexing caveats.
