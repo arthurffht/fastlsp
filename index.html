@@ -203,6 +203,16 @@ footer nav { margin: 0; }
   tbody th:first-child, thead th:first-child { position: sticky; left: 0; background: var(--surface); white-space: normal; min-width: 104px; }
 }
 @media (max-width: 420px) { .tools { grid-template-columns: 1fr; } }
+.demos video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; background: var(--bg); }
+.demos .demo-cap { padding: 12px 16px 14px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); text-wrap: pretty; }
+.demos .demo-cap b { color: var(--accent); font-weight: 600; }
+.demos .demo-cap code { color: var(--text); }
+.demos .demo + .demo { border-top: 1px solid var(--line); }
+.demos .demo + .demo::before { content: attr(data-title); display: block; padding: 12px 16px 0; font-size: 14px; font-weight: 600; }
+.js .demos .demo + .demo::before { content: none; }
+@media (max-width: 600px) {
+  .demos .demo-cap { padding: 10px 12px 12px; font-size: 13px; }
+}
 </style>
 </head>
 <body>
@@ -210,6 +220,7 @@ footer nav { margin: 0; }
   <header class="top">
     <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.6.0</span></a>
     <nav aria-label="Main">
+      <a href="#demos">Demos</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#dashboard">Dashboard</a>
       <a href="#install">Install</a>
@@ -249,10 +260,35 @@ footer nav { margin: 0; }
       </div>
     </div>
 
-    <section id="recording">
-      <h2>Real live execution — side by side</h2>
-      <p>13-second silent recording from real execution on <code>fastapi/fastapi</code> (<code>7cc661e</code>): <code>pyright</code> takes <strong>8.93 s</strong> while warm <code>fastlsp</code> finishes <code>check</code> (<strong>4.8 ms</strong>), <code>outline</code> (<strong>10.8 ms</strong>), and <code>impact</code> (<strong>83.5 ms</strong>) in <strong>99 ms</strong> combined.</p>
-      <video autoplay loop muted playsinline controls preload="metadata" poster="video-poster-v040.png" style="width:100%;border-radius:10px;border:1px solid #30363d;background:#0e1116;display:block;"><source src="real-demo-v040-16x9.mp4" type="video/mp4"></video>
+    <section id="demos">
+      <h2>Live demos (Windows 11, v0.6.0)</h2>
+      <p>Three screen recordings of Windows Terminal running <code>fastlsp 0.6.0</code> on <code>fastapi/fastapi</code>. Each clip plays with its recorded sound; use the player controls to mute it.</p>
+      <div class="panel demos" id="demo-player">
+        <div class="tabs" role="tablist" aria-label="Demo scenario" hidden>
+          <button role="tab" type="button" id="dt-speed" aria-controls="dp-speed" aria-selected="true">Speed race</button>
+          <button role="tab" type="button" id="dt-tokens" aria-controls="dp-tokens" aria-selected="false" tabindex="-1">Token savings</button>
+          <button role="tab" type="button" id="dt-setup" aria-controls="dp-setup" aria-selected="false" tabindex="-1">Zero-config setup</button>
+          <span class="ind" aria-hidden="true"></span>
+        </div>
+        <div class="demo" role="tabpanel" id="dp-speed" aria-labelledby="dt-speed" data-title="Speed race">
+          <video controls playsinline preload="metadata" width="1920" height="1080" poster="media/fastlsp-v060-clip1-speed-poster.webp" aria-label="Speed race: pyright on the whole fastapi package versus fastlsp check on one file">
+            <source src="media/fastlsp-v060-clip1-speed-16x9.mp4" type="video/mp4">
+          </video>
+          <p class="demo-cap"><b><code>fastlsp check</code> 1.37 s</b> vs <code>pyright</code> 10.27 s, wall-clock from the same edit on the same machine. <code>pyright</code> checks the whole package; <code>fastlsp</code> checks the edited file through a warm daemon &middot; Windows 11 &middot; <code>fastapi/fastapi</code> &middot; fastlsp v0.6.0</p>
+        </div>
+        <div class="demo" role="tabpanel" id="dp-tokens" aria-labelledby="dt-tokens" data-title="Token savings">
+          <video controls playsinline preload="none" width="1920" height="1080" poster="media/fastlsp-v060-clip2-tokens-poster.webp" aria-label="Token savings: fastlsp outline and fastlsp impact output on fastapi">
+            <source src="media/fastlsp-v060-clip2-tokens-16x9.mp4" type="video/mp4">
+          </video>
+          <p class="demo-cap"><code>fastlsp outline</code>: <b>2,042 vs 37,399 tokens (&minus;94.5%)</b> &middot; <code>fastlsp impact</code>: <b>844 vs 54,409 tokens (&minus;98.4%)</b> &middot; command output vs reading the whole file, tiktoken o200k_base &middot; Windows 11 &middot; <code>fastapi/fastapi</code> &middot; fastlsp v0.6.0</p>
+        </div>
+        <div class="demo" role="tabpanel" id="dp-setup" aria-labelledby="dt-setup" data-title="Zero-config setup">
+          <video controls playsinline preload="none" width="1920" height="1080" poster="media/fastlsp-v060-clip3-setup-poster.webp" aria-label="Zero-config setup: fastlsp --version, fastlsp doctor and fastlsp check on Windows 11">
+            <source src="media/fastlsp-v060-clip3-setup-16x9.mp4" type="video/mp4">
+          </video>
+          <p class="demo-cap"><code>fastlsp --version</code>, <code>fastlsp doctor</code> (finds the installed pyright and rust-analyzer) and an instant <code>fastlsp check</code>, with no configuration file &middot; Windows 11 &middot; <code>fastapi/fastapi</code> &middot; fastlsp v0.6.0</p>
+        </div>
+      </div>
       <p class="verify">Reproduce locally: <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.sh"><code>bench/whole_task.sh</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.ps1"><code>bench/whole_task.ps1</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md"><code>bench/RESULTS.md</code></a></p>
     </section>
 
@@ -427,7 +463,7 @@ footer nav { margin: 0; }
 <script>
 (function () {
   "use strict";
-  var list = document.querySelector('[role="tablist"]');
+  var list = document.querySelector('#install [role="tablist"]');
   var tabs = Array.prototype.slice.call(list.querySelectorAll('[role="tab"]'));
   function select(tab, focus) {
     tabs.forEach(function (t) {
@@ -456,6 +492,41 @@ footer nav { margin: 0; }
   });
   list.hidden = false;
   select(tabs[0]);
+
+  // Demo selector: one clip visible at a time; switching pauses the clip being left.
+  var demoList = document.querySelector('#demo-player [role="tablist"]');
+  if (demoList) {
+    var demoTabs = Array.prototype.slice.call(demoList.querySelectorAll('[role="tab"]'));
+    var showDemo = function (tab, focus) {
+      demoTabs.forEach(function (t) {
+        var on = t === tab;
+        var panel = document.getElementById(t.getAttribute("aria-controls"));
+        t.setAttribute("aria-selected", on);
+        t.tabIndex = on ? 0 : -1;
+        if (!on) panel.querySelectorAll("video").forEach(function (v) { if (!v.paused) v.pause(); });
+        panel.hidden = !on;
+      });
+      if (focus) tab.focus();
+      moveDemoInd();
+    };
+    var moveDemoInd = function () {
+      var t = demoList.querySelector('[aria-selected="true"]');
+      demoList.querySelector(".ind").style.transform = "translateX(" + t.offsetLeft + "px) scaleX(" + t.offsetWidth + ")";
+    };
+    addEventListener("resize", moveDemoInd);
+    if (document.fonts) document.fonts.ready.then(moveDemoInd);
+    demoTabs.forEach(function (t, i) {
+      t.addEventListener("click", function () { showDemo(t); });
+      t.addEventListener("keydown", function (e) {
+        var to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: demoTabs.length - 1 }[e.key];
+        if (to === undefined) return;
+        e.preventDefault();
+        showDemo(demoTabs[(to + demoTabs.length) % demoTabs.length], true);
+      });
+    });
+    demoList.hidden = false;
+    showDemo(demoTabs[0]);
+  }
 
   document.querySelectorAll(".copy").forEach(function (b) {
     var code = b.parentNode.querySelector("code"), timer;
