@@ -452,6 +452,7 @@ pub mod fake_server {
                             | "rejects-pull"
                             | "refreshes"
                             | "refreshes-in-flight"
+                            | "rechecks"
                     );
                     respond(
                         id,
@@ -509,6 +510,26 @@ pub mod fake_server {
                     let previous = &message["params"]["previousResultId"];
                     let text = format!("pull {} after {previous}", self.pulls);
                     respond(id, json!({ "kind": "full", "items": [diagnostic(&text)] }));
+                }
+                // Withdraws its report while the compiler runs again, and announces the end of
+                // that run just before the results.
+                "textDocument/diagnostic" if self.behavior == "rechecks" => {
+                    self.pulls += 1;
+                    if self.pulls == 2 {
+                        progress("begin");
+                        notify(
+                            "textDocument/publishDiagnostics",
+                            json!({ "uri": uri, "diagnostics": [] }),
+                        );
+                        let uri = uri.to_string();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(PUSH_DELAY);
+                            progress("end");
+                            std::thread::sleep(Duration::from_millis(10));
+                            publish(&uri, None, "second run");
+                        });
+                    }
+                    respond(id, json!({ "kind": "full", "items": [] }));
                 }
                 "textDocument/diagnostic" => {
                     if self.state.join("finish-indexing").exists() {

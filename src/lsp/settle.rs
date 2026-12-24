@@ -74,14 +74,16 @@ struct Observation {
 impl Observation {
     /// Returns when to stop waiting, or `None` when the stored diagnostics are final.
     fn deadline(&self, started: Instant, wait: &DiagnosticsWait) -> Option<Instant> {
-        let answered = self.fresh_push || (self.pull == PullOutcome::Items && !self.push_items);
+        let answered = (self.fresh_push && !self.may_be_cleared())
+            || (self.pull == PullOutcome::Items && !self.push_items);
+        let starting = started < self.initialized_at + wait.cold_start;
 
         if self.indexing {
             return if self.workspace_wide {
                 Some(started + wait.cold_start)
             } else if answered {
                 None
-            } else if self.published {
+            } else if self.published && !(self.fresh_push && starting) {
                 Some(started + wait.push)
             } else {
                 Some(started + wait.cold_start)
@@ -92,8 +94,11 @@ impl Observation {
         }
 
         let settled_after_sync = self.settled_at.filter(|at| *at > self.sent_at);
+        if self.fresh_push {
+            // Servers may announce the end of a compiler run just before its results.
+            return settled_after_sync.map(|at| at + TRAILING_PUSH_GRACE);
+        }
         let idle_since = settled_after_sync.unwrap_or(self.sent_at);
-        let starting = started < self.initialized_at + wait.cold_start;
         let deadline = match self.pull {
             // Nothing heard from this server yet: it may be loading without saying so.
             PullOutcome::Unavailable if !self.session_published && !self.seen_progress => {
@@ -114,7 +119,19 @@ impl Observation {
 
     /// Returns true when the stored diagnostics may be incomplete because of indexing.
     fn is_incomplete(&self) -> bool {
-        self.indexing && (self.workspace_wide || !self.fresh_push)
+        self.indexing && (self.workspace_wide || !self.fresh_push || self.is_empty())
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.push_items && self.pull != PullOutcome::Items
+    }
+
+    /// Returns true when the empty result may only be the server withdrawing its previous
+    /// report at the start of a new compiler run, as `rust-analyzer` does.
+    fn may_be_cleared(&self) -> bool {
+        let worked_since_sync =
+            self.indexing || self.settled_at.is_some_and(|at| at > self.sent_at);
+        self.is_empty() && worked_since_sync
     }
 }
 
@@ -319,6 +336,7 @@ mod tests {
         assert!(seen.is_incomplete());
 
         seen.fresh_push = true;
+        seen.push_items = true;
         assert_eq!(seen.deadline(now, &WAIT), None);
         assert!(!seen.is_incomplete());
 
@@ -326,6 +344,48 @@ mod tests {
         seen.workspace_wide = true;
         assert_eq!(seen.deadline(now, &WAIT), Some(now + WAIT.cold_start));
         assert!(seen.is_incomplete());
+    }
+
+    #[test]
+    fn empty_push_while_indexing_is_not_a_clean_result() {
+        let now = Instant::now() + Duration::from_secs(120);
+        for pull in [PullOutcome::Unavailable, PullOutcome::Empty] {
+            let mut seen = warm(now, pull);
+            seen.sent_at = now - Duration::from_secs(3);
+            seen.fresh_push = true;
+            seen.indexing = true;
+            assert_eq!(seen.deadline(now, &WAIT), Some(now + WAIT.push));
+            assert!(seen.is_incomplete());
+
+            // A server that has just started gets the longer limit.
+            seen.initialized_at = now - Duration::from_secs(3);
+            assert_eq!(seen.deadline(now, &WAIT), Some(now + WAIT.cold_start));
+
+            // The results may follow the end of the work that produced them.
+            let settled = now + Duration::from_millis(400);
+            seen.indexing = false;
+            seen.settled_at = Some(settled);
+            assert_eq!(
+                seen.deadline(now, &WAIT),
+                Some(settled + TRAILING_PUSH_GRACE)
+            );
+            assert!(!seen.is_incomplete());
+
+            seen.push_items = true;
+            assert_eq!(seen.deadline(now, &WAIT), None);
+
+            // Work that finished before the document was sent cannot have cleared anything.
+            seen.push_items = false;
+            seen.settled_at = Some(seen.sent_at - Duration::from_secs(1));
+            assert_eq!(seen.deadline(now, &WAIT), None);
+        }
+
+        // Diagnostics that were found are reported without waiting for the rest.
+        let mut seen = warm(now, PullOutcome::Items);
+        seen.fresh_push = true;
+        seen.indexing = true;
+        assert_eq!(seen.deadline(now, &WAIT), None);
+        assert!(!seen.is_incomplete());
     }
 
     #[test]

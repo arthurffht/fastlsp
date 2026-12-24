@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `check` no longer reports a file as clean when `rust-analyzer` withdraws its diagnostics because `cargo check` runs again, as it does right after a cold start. It waits for the new results or reports that the server is still indexing.
 - An empty pull response no longer erases pushed diagnostics, such as `cargo check` errors from `rust-analyzer`. Edited files are also reported as saved, so those errors are refreshed after each edit. Opening a file is not reported as a save.
 - File watching and diagnostics for files outside the workspace use bounded memory. When too many changes arrive at once, the server is restarted instead of missing some.
 - On Windows, servers installed by npm, pnpm or yarn as `.cmd` files are started through Node.js directly, without a command interpreter.

@@ -54,6 +54,10 @@ const TESTS: &[(&str, fn())] = &[
         diagnostic_refresh_is_acknowledged_and_pulled_again,
     ),
     (
+        "withdrawn_report_is_not_a_clean_result_while_the_compiler_runs_again",
+        withdrawn_report_is_not_a_clean_result_while_the_compiler_runs_again,
+    ),
+    (
         "configuration_is_answered_per_section",
         configuration_is_answered_per_section,
     ),
@@ -278,6 +282,19 @@ fn diagnostic_refresh_is_acknowledged_and_pulled_again() {
         assert_eq!(workspace.count("textDocument/diagnostic"), 2);
         assert_eq!(workspace.state("responses"), "null\n");
     }
+}
+
+fn withdrawn_report_is_not_a_clean_result_while_the_compiler_runs_again() {
+    let workspace = Workspace::new("rechecks");
+    let daemon = Daemon::new();
+    let file = workspace.write("main.ts", "export const a = 1;\n");
+    assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 1"]);
+
+    let summary = daemon.check(&file);
+    assert_eq!(messages(&summary), ["second run"]);
+    assert!(!summary.indexing);
+    // The new report is final, so nothing is waited for anymore.
+    assert_eq!(messages(&daemon.check(&file)), ["second run"]);
 }
 
 fn configuration_is_answered_per_section() {
