@@ -6,7 +6,36 @@ Keeps your language servers warm, so coding agents get compiler-accurate answers
 
 One Rust binary: a background LSP daemon, an MCP server with four tools, and a CLI. It works with TypeScript, JavaScript, Python, Rust and Go through the language servers you already have installed.
 
-![Real terminal benchmark: pyright vs fastlsp check, outline, and impact](assets/demo-bench.gif)
+## Live demo
+
+<a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-speed-preview.gif" width="100%" alt="Speed race in Windows 11 Terminal on fastapi/fastapi: pyright finishes the whole package in 10.27 s while fastlsp check returns in 1.37 s through a warm daemon"></a>
+
+<p align="center"><sub>Real Windows 11 Terminal recording on <code>fastapi/fastapi</code> &middot; fastlsp v0.6.0 warm daemon (<b>1.37 s</b>) vs <code>pyright</code> whole package (<b>10.27 s</b>) &middot; <a href="https://arthurffht.github.io/fastlsp/#demos">Click for 60 fps HD with audio</a></sub></p>
+
+<table>
+  <tr>
+    <td width="33%" align="center" valign="top">
+      <a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-clip1-speed-poster.webp" alt="Speed race: pyright 10.27 s vs fastlsp 1.37 s"></a><br>
+      <b>Speed Race</b><br>
+      <code>1.37 s</code> vs <code>10.27 s</code><br>
+      <sub><code>fastapi/fastapi</code>, Windows 11</sub>
+    </td>
+    <td width="33%" align="center" valign="top">
+      <a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-clip2-tokens-poster.webp" alt="Token savings: outline -94.5%, impact -98.4%"></a><br>
+      <b>Token Savings</b><br>
+      <code>-94.5%</code> (<code>outline</code>) &middot; <code>-98.4%</code> (<code>impact</code>)<br>
+      <sub>vs reading the whole file, <code>tiktoken</code> <code>o200k_base</code></sub>
+    </td>
+    <td width="33%" align="center" valign="top">
+      <a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-clip3-setup-poster.webp" alt="Zero-config setup: fastlsp --version, fastlsp doctor, fastlsp check"></a><br>
+      <b>Zero-Config Setup</b><br>
+      <code>doctor</code> auto-detects installed LSPs, instant <code>check</code><br>
+      <sub>One binary, no configuration file</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center"><a href="https://arthurffht.github.io/fastlsp/#demos">Watch all three clips on the live demo page &rarr;</a></p>
 
 ## Why?
 
