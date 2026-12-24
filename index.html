@@ -13,9 +13,9 @@
 <meta property="og:url" content="https://arthurffht.github.io/fastlsp/">
 <meta property="og:title" content="fastlsp: warm language servers for coding agents">
 <meta property="og:description" content="Persistent polyglot LSP daemon and MCP server. One Rust binary under 2 MiB, four semantic tools, about 268 schema tokens.">
-<meta property="og:image" content="https://arthurffht.github.io/fastlsp/dashboard-v021.png">
+<meta property="og:image" content="https://arthurffht.github.io/fastlsp/dashboard-v030.png">
 <meta property="og:image:type" content="image/png">
-<meta property="og:image:width" content="2880">
+<meta property="og:image:width" content="3040">
 <meta property="og:image:height" content="2080">
 <meta property="og:image:alt" content="The fastlsp local dashboard: semantic calls, latency, tokens saved and time saved, by agent, workspace and tool">
 <meta name="twitter:card" content="summary_large_image">
@@ -98,7 +98,7 @@ h2 + p code, .cap code, .notes code, .hint code { color: var(--text); }
 .box button:hover { border-color: var(--muted); }
 .view { flex: 1; min-height: 0; overflow: auto; display: flex; padding: 0 16px 16px; }
 .view img { display: block; margin: auto; max-width: 100%; max-height: 100%; width: auto; height: auto; border: 1px solid var(--line); border-radius: 6px; cursor: zoom-in; }
-.view.full img { max-width: none; max-height: none; width: 1440px; cursor: zoom-out; }
+.view.full img { max-width: none; max-height: none; width: 1520px; cursor: zoom-out; }
 html:has(.box[open]) { overflow: hidden; }
 
 .race { padding: 0 20px 18px; }
@@ -124,6 +124,8 @@ html:has(.box[open]) { overflow: hidden; }
 .result { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 18px; margin-top: 18px; }
 .result strong { font: 600 22px/1.3 var(--mono); color: var(--accent); }
 .how { margin-top: 8px; font-size: 13px; color: var(--muted); }
+.verify { margin-top: 12px; font-size: 13px; color: var(--muted); }
+.verify code { color: var(--text); }
 
 @media (prefers-reduced-motion: no-preference) {
   .js .rv { opacity: 0; transform: translateY(14px); }
@@ -206,13 +208,13 @@ footer nav { margin: 0; }
 <body>
 <div class="wrap">
   <header class="top">
-    <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.2.1</span></a>
+    <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.3.0</span></a>
     <nav aria-label="Main">
       <a href="#benchmarks">Benchmarks</a>
       <a href="#dashboard">Dashboard</a>
       <a href="#install">Install</a>
       <a href="https://github.com/arthurffht/fastlsp">GitHub</a>
-      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.2.1">Release v0.2.1</a>
+      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.3.0">Release v0.3.0</a>
     </nav>
   </header>
 
@@ -222,7 +224,7 @@ footer nav { margin: 0; }
       <p class="lede">fastlsp is a persistent polyglot LSP daemon and MCP server. One static Rust binary under 2&nbsp;MiB, 4&nbsp;semantic tools, ~268 schema tokens.</p>
       <div class="cta">
         <a class="btn main" href="https://github.com/arthurffht/fastlsp">View on GitHub</a>
-        <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.2.1">Download v0.2.1</a>
+        <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.3.0">Download v0.3.0</a>
       </div>
 
       <div class="panel race" id="race" role="region" aria-label="Live benchmark race">
@@ -247,44 +249,44 @@ footer nav { margin: 0; }
       </div>
     </div>
 
+    <section id="recording">
+      <h2>Real terminal recording — zero simulation</h2>
+      <p>Unedited 12-second silent capture on Linux x86_64 running real <code>pyright</code> (8.744s) side-by-side against warm <code>fastlsp check</code> (0.004s) on <code>fastapi/applications.py</code>.</p>
+      <video autoplay loop muted playsinline controls preload="metadata" style="width:100%;border-radius:10px;border:1px solid #30363d;background:#0e1116;display:block;"><source src="real-terminal-bench.mp4" type="video/mp4"></video>
+      <p class="verify">Reproduce locally: <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.sh"><code>bench/reproduce.sh</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.ps1"><code>bench/reproduce.ps1</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md"><code>bench/RESULTS.md</code></a></p>
+    </section>
+
     <section id="install">
       <h2>Install</h2>
       <p>One binary, no runtime. It uses the language servers you already have.</p>
       <div class="panel">
         <div class="tabs" role="tablist" aria-label="Install method" hidden>
-          <button role="tab" id="t-brew" aria-controls="p-brew" aria-selected="true">Homebrew</button>
+          <button role="tab" id="t-unix" aria-controls="p-unix" aria-selected="true">macOS / Linux</button>
           <button role="tab" id="t-win" aria-controls="p-win" aria-selected="false" tabindex="-1">Windows</button>
-          <button role="tab" id="t-unix" aria-controls="p-unix" aria-selected="false" tabindex="-1">Linux</button>
+          <button role="tab" id="t-brew" aria-controls="p-brew" aria-selected="false" tabindex="-1">Homebrew</button>
+          <button role="tab" id="t-agent" aria-controls="p-agent" aria-selected="false" tabindex="-1">AI agent</button>
           <button role="tab" id="t-cargo" aria-controls="p-cargo" aria-selected="false" tabindex="-1">Cargo</button>
           <span class="ind" aria-hidden="true"></span>
+        </div>
+        <div role="tabpanel" id="p-unix" aria-labelledby="t-unix">
+          <div class="cmd"><pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+          <p class="hint">macOS and Linux, x86_64 and ARM64, with SHA-256 verification. Then run <code>fastlsp doctor</code>. <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
+        </div>
+        <div role="tabpanel" id="p-win" aria-labelledby="t-win">
+          <div class="cmd"><pre tabindex="0"><code>irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+          <p class="hint">PowerShell for Windows x64 and ARM64 with SHA-256 verification. Direct downloads: <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/fastlsp-v0.3.0-x86_64-pc-windows-msvc.zip">x64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/fastlsp-v0.3.0-aarch64-pc-windows-msvc.zip">ARM64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
         </div>
         <div role="tabpanel" id="p-brew" aria-labelledby="t-brew">
           <div class="cmd"><pre tabindex="0"><code>brew install arthurffht/tap/fastlsp</code></pre><button class="copy" type="button" hidden>Copy</button></div>
           <p class="hint">macOS and Linux, x86_64 and ARM64. Then run <code>fastlsp doctor</code> to see which language servers it finds.</p>
         </div>
+        <div role="tabpanel" id="p-agent" aria-labelledby="t-agent">
+          <div class="cmd"><pre tabindex="0"><code>Install fastlsp from https://github.com/arthurffht/fastlsp, run fastlsp doctor, and configure it as an MCP server for this workspace.</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+          <p class="hint">Paste into any coding agent, or point it at <a href="llms.txt">llms.txt</a> for setup and tool schemas.</p>
+        </div>
         <div role="tabpanel" id="p-cargo" aria-labelledby="t-cargo">
-          <div class="cmd"><pre tabindex="0"><code>cargo install --git https://github.com/arthurffht/fastlsp --tag v0.2.1 --locked</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">Builds the tagged release from source.</p>
-        </div>
-        <div role="tabpanel" id="p-win" aria-labelledby="t-win">
-          <div class="cmd"><pre tabindex="0"><code>$f = "fastlsp-v0.2.1-x86_64-pc-windows-msvc"
-$d = "$env:LOCALAPPDATA\Programs\fastlsp"
-Invoke-WebRequest "https://github.com/arthurffht/fastlsp/releases/download/v0.2.1/$f.zip" -OutFile "$env:TEMP\$f.zip" -UseBasicParsing
-Expand-Archive "$env:TEMP\$f.zip" $d -Force
-&amp; "$d\fastlsp.exe" doctor</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">PowerShell. Then add <code>%LOCALAPPDATA%\Programs\fastlsp</code> to your <code>PATH</code>. Direct downloads: <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.2.1/fastlsp-v0.2.1-x86_64-pc-windows-msvc.zip">x64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.2.1/fastlsp-v0.2.1-aarch64-pc-windows-msvc.zip">ARM64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.2.1/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
-        </div>
-        <div role="tabpanel" id="p-unix" aria-labelledby="t-unix">
-          <div class="cmd"><pre tabindex="0"><code>case "$(uname -sm)" in
-  "Darwin arm64")  t=aarch64-apple-darwin ;;
-  "Darwin x86_64") t=x86_64-apple-darwin ;;
-  "Linux aarch64") t=aarch64-unknown-linux-musl ;;
-  "Linux x86_64")  t=x86_64-unknown-linux-musl ;;
-esac
-curl -fsSL "https://github.com/arthurffht/fastlsp/releases/download/v0.2.1/fastlsp-v0.2.1-$t.tar.gz" | tar xz
-mkdir -p ~/.local/bin
-install -m 755 "fastlsp-v0.2.1-$t/fastlsp" ~/.local/bin/fastlsp</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">Also works on macOS. Make sure <code>~/.local/bin</code> is on your <code>PATH</code>. <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.2.1/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
+          <div class="cmd"><pre tabindex="0"><code>cargo install --git https://github.com/arthurffht/fastlsp --tag v0.3.0 --locked</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+          <p class="hint">Builds the tagged v0.3.0 release from source.</p>
         </div>
       </div>
     </section>
@@ -293,8 +295,8 @@ install -m 755 "fastlsp-v0.2.1-$t/fastlsp" ~/.local/bin/fastlsp</code></pre><but
       <h2>A local dashboard for what your agents actually do</h2>
       <p>Run <code>fastlsp ui</code> to see every semantic call, how long it took and how many tokens it saved.</p>
       <div class="panel frame">
-        <div class="bar"><i class="dot"></i>127.0.0.1:4747 <a href="./dashboard-v021.png" data-zoom>Inspect full resolution</a></div>
-        <a class="zoom" href="./dashboard-v021.png" data-zoom aria-label="Open the dashboard screenshot full screen"><img src="./dashboard-v021.png" width="2880" height="2080" alt="fastlsp dashboard with 18 semantic calls, 9 ms median latency, 147,542 tokens saved and 59.0 s saved, broken down by agent, workspace and tool, above a list of recent calls and warm language servers"></a>
+        <div class="bar"><i class="dot"></i>127.0.0.1:4747 <a href="./dashboard-v030.png" data-zoom>Inspect full resolution</a></div>
+        <a class="zoom" href="./dashboard-v030.png" data-zoom aria-label="Open the dashboard screenshot full screen"><img src="./dashboard-v030.png" width="3040" height="2080" alt="fastlsp dashboard with 28 semantic calls, 7 ms median latency, 193,547 tokens saved and 2m 12s saved, broken down by agent, workspace and tool, above recent calls and warm workspaces and LSP memory"></a>
       </div>
       <div class="cap">
         <p><b>100% local, zero telemetry</b>Served only on <code>127.0.0.1</code>. Calls are recorded in a JSON file on your machine.</p>
@@ -394,13 +396,14 @@ install -m 755 "fastlsp-v0.2.1-$t/fastlsp" ~/.local/bin/fastlsp</code></pre><but
       <a href="https://github.com/arthurffht/fastlsp/releases">Releases</a>
       <a href="https://github.com/arthurffht/fastlsp/blob/main/CHANGELOG.md">Changelog</a>
       <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md">bench/RESULTS.md</a>
+      <a href="llms.txt">llms.txt</a>
     </nav>
   </div>
 </footer>
 
 <dialog class="box" id="box" aria-label="Dashboard screenshot">
-  <div class="bar"><span>2880 × 2080</span><button type="button" id="box-size">Actual size</button><button type="button" id="box-close">Close</button></div>
-  <div class="view" tabindex="-1"><img src="./dashboard-v021.png" width="2880" height="2080" loading="lazy" alt="fastlsp dashboard, full resolution"></div>
+  <div class="bar"><span>3040 × 2080</span><button type="button" id="box-size">Actual size</button><button type="button" id="box-close">Close</button></div>
+  <div class="view" tabindex="-1"><img src="./dashboard-v030.png" width="3040" height="2080" loading="lazy" alt="fastlsp dashboard, full resolution"></div>
 </dialog>
 
 <script>

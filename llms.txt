@@ -1,0 +1,49 @@
+# fastlsp
+
+> Persistent polyglot LSP daemon and MCP server for coding agents. One static Rust binary under 2 MiB exposing four compiler-accurate semantic tools (~268 schema tokens) over standard stdio MCP for Rust, TypeScript/JavaScript, Python, and Go using the language servers already installed on the machine.
+
+## Install
+
+- macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh`
+- Windows (PowerShell): `irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex`
+- Homebrew: `brew install arthurffht/tap/fastlsp`
+
+## Quick setup
+
+```bash
+fastlsp doctor               # verify detected language servers
+fastlsp install --dry-run    # preview MCP client config edits before writing
+fastlsp install              # configure supported clients with reversible .fastlsp.bak backups
+fastlsp ui                   # open the local savings and latency dashboard (127.0.0.1:4747)
+```
+
+## Universal MCP stdio configuration
+
+```json
+{
+  "mcpServers": {
+    "fastlsp": {
+      "command": "fastlsp",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+## Semantic MCP tools
+
+- `check`: Instant diagnostics via warm LSP (errors first, up to 20). Parameters: `path` (string, optional; file or directory path, defaults to current working directory).
+- `impact`: References and call sites for a symbol via LSP (capped at 30). Parameters: `file` (string, required), `symbol` (string, required), `line_hint` (integer, optional).
+- `context`: Hover type signature, documentation, and definition for a symbol via LSP. Parameters: `file` (string, required), `symbol` (string, required), `line_hint` (integer, optional).
+- `outline`: Compact document symbols and line ranges for a file via LSP. Parameters: `file` (string, required).
+
+## Docs and benchmarks
+
+- [Repository](https://github.com/arthurffht/fastlsp): Source code, issue tracker, and releases
+- [README](https://github.com/arthurffht/fastlsp/blob/main/README.md): Overview, quick start, and architecture
+- [Benchmark results](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md): Latency and token benchmarks, hardware, and pinned commits
+- [Linux/macOS benchmark script](https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.sh): Reproduce benchmarks locally on Unix
+- [Windows benchmark script](https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.ps1): Reproduce benchmarks locally on PowerShell
+- [Configuration guide](https://github.com/arthurffht/fastlsp/blob/main/docs/CONFIGURATION.md): Client configs (JSON/TOML), overrides, and daemon settings
+- [Security](https://github.com/arthurffht/fastlsp/blob/main/docs/SECURITY.md): Local-only execution model, checksums, and telemetry policy
+- [Release v0.3.0](https://github.com/arthurffht/fastlsp/releases/tag/v0.3.0): Prebuilt binaries and `SHA256SUMS.txt`
