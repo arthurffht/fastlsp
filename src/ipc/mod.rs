@@ -15,6 +15,9 @@ pub mod windows;
 /// Maximum length-prefixed IPC frame payload size (64 MB).
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Error code of every failure the daemon reports.
+pub const DAEMON_ERROR_CODE: i32 = -32000;
+
 /// Initial handshake sent by a CLI/MCP shim immediately after opening an IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeRequest {

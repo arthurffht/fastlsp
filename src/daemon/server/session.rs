@@ -1,0 +1,165 @@
+//! A single language server session and how it is started.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use tokio::sync::Mutex as AsyncMutex;
+
+use super::DaemonState;
+use crate::daemon::registry::{
+    default_global_config_path, load_global_config, parse_repo_config, resolve_server,
+    GlobalConfig, RepoConfig,
+};
+use crate::daemon::root::{resolve_workspace_root, GitHeadWatcher, WorkspaceKey};
+use crate::daemon::sync::{DocumentSyncState, FileChangeType, WorkspaceWatcher};
+use crate::error::{DaemonError, Result};
+use crate::lsp::client::LspClient;
+use crate::lsp::uri::path_to_uri;
+
+/// A running language server together with everything needed to keep it in sync.
+///
+/// Sessions are shared by concurrent requests. Only document synchronization takes a lock,
+/// and only the one of the session concerned.
+pub(super) struct WorkspaceSession {
+    pub(super) client: Arc<LspClient>,
+    pub(super) preset_id: String,
+    watcher: Option<WorkspaceWatcher>,
+    /// Records the branch the server was started on.
+    git_head: Option<GitHeadWatcher>,
+    /// Held while sending document notifications, so concurrent requests cannot reorder
+    /// them or observe a version before the server has received it.
+    pub(super) documents: AsyncMutex<DocumentSyncState>,
+}
+
+impl WorkspaceSession {
+    /// Returns why this session can no longer be used, if that is the case.
+    pub(super) fn stale_reason(&self) -> Option<String> {
+        // Never serve results cached by a process that no longer exists.
+        if !self.client.is_alive() {
+            return Some("language server exited".to_string());
+        }
+        if self
+            .watcher
+            .as_ref()
+            .is_some_and(WorkspaceWatcher::overflowed)
+        {
+            return Some("too many files changed to report them one by one".to_string());
+        }
+        // Compare against the branch at startup without updating it, so that every
+        // concurrent request notices the switch.
+        let switch = self.git_head.clone()?.check_changed()?;
+        Some(format!(
+            "branch switched from {} to {}",
+            switch.previous, switch.current
+        ))
+    }
+
+    pub(super) fn take_watched_events(&self) -> Vec<(String, FileChangeType)> {
+        self.watcher
+            .iter()
+            .flat_map(WorkspaceWatcher::drain_pending)
+            .map(|event| (event.uri, event.change_type))
+            .collect()
+    }
+
+    /// Sends `didClose` for `path` and forgets the document and its diagnostics.
+    pub(super) async fn close_document(
+        &self,
+        documents: &mut DocumentSyncState,
+        path: &Path,
+    ) -> Result<()> {
+        let uri = path_to_uri(path)?;
+        self.client.did_close(&uri).await?;
+        documents.forget(path);
+        if let Ok(mut store) = self.client.lock_diagnostics() {
+            store.clear_uri(&uri);
+        }
+        Ok(())
+    }
+
+    /// Closes tracked documents that were deleted from disk.
+    pub(super) async fn close_deleted(&self, documents: &mut DocumentSyncState) -> Result<()> {
+        for path in documents.deleted_files() {
+            self.close_document(documents, &path).await?;
+        }
+        Ok(())
+    }
+}
+
+impl DaemonState {
+    pub(super) async fn start_session(&self, key: &WorkspaceKey) -> Result<WorkspaceSession> {
+        // Reading configuration and probing for servers block, the latter even runs
+        // `rust-analyzer --version`, so keep them away from the threads serving requests.
+        let (language, root) = (key.language, key.manifest_root.clone());
+        let (resolved, git_head, diagnostics_root) = run_blocking(move || {
+            let global_cfg = load_global_config(&default_global_config_path())?;
+            let repo_cfg = load_repo_config_if_present(&root, &global_cfg)?;
+            let resolved = resolve_server(language, &root, &global_cfg, repo_cfg.as_ref())?;
+            // Servers may load the project around a package, e.g. a whole Cargo workspace.
+            let diagnostics_root = resolve_workspace_root(&root)?;
+            Ok((
+                resolved,
+                GitHeadWatcher::for_workspace(&root),
+                diagnostics_root,
+            ))
+        })
+        .await?;
+
+        // Watch from the start: files may change while the server is loading them. Setting
+        // up the watcher walks the whole tree on some platforms.
+        let root = key.manifest_root.clone();
+        let watcher = tokio::task::spawn_blocking(move || WorkspaceWatcher::watch(&root).ok());
+        // The server itself has to be started from a long-lived runtime thread, because
+        // Linux ties its life to the thread that spawned it.
+        let client = LspClient::spawn_and_initialize(
+            &resolved,
+            &key.manifest_root,
+            &diagnostics_root,
+            key.language,
+            self.logger.clone(),
+        )
+        .await?;
+
+        #[cfg(windows)]
+        if let (Some(job), Some(pid)) = (&self.job_object, client.child_pid()) {
+            if let Err(err) = job.assign_pid(pid) {
+                self.logger.warn(
+                    "daemon:job",
+                    &format!("failed to assign child PID {pid} to Win32 Job Object: {err}"),
+                );
+            }
+        }
+
+        Ok(WorkspaceSession {
+            client: Arc::new(client),
+            preset_id: resolved.preset_id,
+            watcher: watcher.await.unwrap_or_default(),
+            git_head,
+            documents: AsyncMutex::new(DocumentSyncState::with_max_open(
+                self.config.max_open_documents,
+            )),
+        })
+    }
+}
+
+/// Runs blocking file system or process work on the thread pool meant for it.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(DaemonError::BackgroundTask)?
+}
+
+fn load_repo_config_if_present(
+    manifest_root: &Path,
+    global: &GlobalConfig,
+) -> Result<Option<RepoConfig>> {
+    let repo_file = manifest_root.join("fastlsp.toml");
+    if !repo_file.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&repo_file)?;
+    Ok(Some(parse_repo_config(&raw, global)?))
+}

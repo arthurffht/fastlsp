@@ -10,7 +10,7 @@ use tokio::net::unix::SocketAddr;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
-use crate::error::{FastLspError, Result};
+use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{is_sandbox_permission_error, user_scope_hash};
 
 /// Returns the user-isolated Unix runtime directory (`0700`):
@@ -77,10 +77,9 @@ impl UnixServer {
         lock_name.push(".lock");
         let lock = lock_file(Path::new(&lock_name), libc::LOCK_EX | libc::LOCK_NB).map_err(
             |err| match err.kind() {
-                io::ErrorKind::WouldBlock => FastLspError::DaemonUnavailable(format!(
-                    "another fastlsp daemon is already serving {}",
-                    socket.display()
-                )),
+                io::ErrorKind::WouldBlock => {
+                    FastLspError::Daemon(DaemonError::AlreadyRunning(socket.to_path_buf()))
+                }
                 _ => sandbox_or_io(err),
             },
         )?;
@@ -304,7 +303,10 @@ mod tests {
         let Err(err) = UnixServer::bind_at(&socket) else {
             panic!("second daemon must not take over a live socket");
         };
-        assert!(matches!(err, FastLspError::DaemonUnavailable(_)), "{err}");
+        assert!(
+            matches!(err, FastLspError::Daemon(DaemonError::AlreadyRunning(_))),
+            "{err}"
+        );
         UnixStream::connect(&socket)
             .await
             .expect("the live socket must still accept connections");
@@ -316,7 +318,10 @@ mod tests {
         // calls `exec`, so the lock may outlive the server for a moment.
         let mut attempts = 0;
         while let Err(err) = UnixServer::bind_at(&socket) {
-            assert!(matches!(err, FastLspError::DaemonUnavailable(_)), "{err}");
+            assert!(
+                matches!(err, FastLspError::Daemon(DaemonError::AlreadyRunning(_))),
+                "{err}"
+            );
             attempts += 1;
             assert!(attempts < 100, "the lock must be released with the server");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

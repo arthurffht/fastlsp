@@ -34,7 +34,7 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOW,
 };
 
-use crate::error::{FastLspError, Result};
+use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{is_sandbox_permission_error, user_scope_hash};
 
 /// Returns the user-scoped Windows Named Pipe path: `\\.\pipe\fastlsp-<user-hash>`.
@@ -202,9 +202,7 @@ pub async fn connect_pipe_client() -> Result<NamedPipeClient> {
         }
     }
 
-    Err(FastLspError::DaemonUnavailable(format!(
-        "named pipe '{name}' remained busy"
-    )))
+    Err(DaemonError::PipeBusy(name).into())
 }
 
 /// Atomic Win32 named mutex serializing daemon startup across concurrent CLI invocations.

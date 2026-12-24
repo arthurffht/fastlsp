@@ -1,0 +1,114 @@
+//! Runtime configuration of the daemon and its defaults.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::daemon::logger::default_log_dir;
+use crate::daemon::sync::DEFAULT_MAX_OPEN_DOCUMENTS;
+use crate::lsp::settle::DiagnosticsWait;
+
+/// Environment variable overriding the idle eviction and daemon shutdown timeout in seconds.
+pub const IDLE_TIMEOUT_ENV_VAR: &str = "FASTLSP_IDLE_TIMEOUT_SECS";
+
+/// Default idle timeout in seconds (15 minutes).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+
+/// Minimum allowed idle timeout in seconds (prevents thrashing active LSP servers).
+pub const MIN_IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum allowed idle timeout in seconds (24 hours).
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
+/// Default maximum number of concurrently warm `(manifest_root, language)` sessions.
+pub const DEFAULT_MAX_WORKSPACES: usize = 3;
+
+/// Default idle timeout before evicting inactive workspaces and shutting down the daemon.
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
+
+/// Default per-child language server RSS watchdog threshold (2 GiB).
+pub const DEFAULT_MAX_CHILD_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Parses and clamps an optional `FASTLSP_IDLE_TIMEOUT_SECS` value into a safe `Duration`.
+///
+/// Missing, empty, or invalid values fall back to `DEFAULT_IDLE_TTL` (900s).
+/// Valid integers are clamped to `[MIN_IDLE_TIMEOUT_SECS, MAX_IDLE_TIMEOUT_SECS]`.
+pub fn parse_idle_timeout_secs(raw: Option<&str>) -> Duration {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_IDLE_TTL;
+    };
+    match trimmed.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs.clamp(MIN_IDLE_TIMEOUT_SECS, MAX_IDLE_TIMEOUT_SECS)),
+        Err(_) => DEFAULT_IDLE_TTL,
+    }
+}
+
+/// Reads `FASTLSP_IDLE_TIMEOUT_SECS` from the process environment with clamping and default fallback.
+pub fn resolve_idle_timeout_from_env() -> Duration {
+    let raw = std::env::var(IDLE_TIMEOUT_ENV_VAR).ok();
+    parse_idle_timeout_secs(raw.as_deref())
+}
+
+/// Runtime configuration for the persistent `fastlsp` daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub max_workspaces: usize,
+    /// Documents kept open per language server before the least recently used is closed.
+    pub max_open_documents: usize,
+    pub idle_ttl: Duration,
+    pub max_child_rss_bytes: u64,
+    pub log_dir: PathBuf,
+    pub diagnostics_wait: DiagnosticsWait,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            max_workspaces: DEFAULT_MAX_WORKSPACES,
+            max_open_documents: DEFAULT_MAX_OPEN_DOCUMENTS,
+            idle_ttl: resolve_idle_timeout_from_env(),
+            max_child_rss_bytes: DEFAULT_MAX_CHILD_RSS_BYTES,
+            log_dir: default_log_dir(),
+            diagnostics_wait: DiagnosticsWait::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_timeout_env_parsing_defaults_and_clamps() {
+        assert_eq!(parse_idle_timeout_secs(None), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("")), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("   ")), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("invalid")), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("-50")), DEFAULT_IDLE_TTL);
+
+        // Clamps below minimum to MIN_IDLE_TIMEOUT_SECS (30s)
+        assert_eq!(
+            parse_idle_timeout_secs(Some("0")),
+            Duration::from_secs(MIN_IDLE_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            parse_idle_timeout_secs(Some("5")),
+            Duration::from_secs(MIN_IDLE_TIMEOUT_SECS)
+        );
+
+        // Accepts in-range values verbatim
+        assert_eq!(
+            parse_idle_timeout_secs(Some("120")),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            parse_idle_timeout_secs(Some(" 600 ")),
+            Duration::from_secs(600)
+        );
+
+        // Clamps above maximum to MAX_IDLE_TIMEOUT_SECS (86400s)
+        assert_eq!(
+            parse_idle_timeout_secs(Some("9999999")),
+            Duration::from_secs(MAX_IDLE_TIMEOUT_SECS)
+        );
+    }
+}

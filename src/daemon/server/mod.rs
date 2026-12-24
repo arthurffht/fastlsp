@@ -1,0 +1,94 @@
+//! The persistent daemon: shared state, language server sessions, and IPC serving.
+//!
+//! - `config`: runtime configuration and its defaults
+//! - `lifecycle`: startup, listener, watchdog and shutdown
+//! - `connection`: handshake and concurrent requests of one client
+//! - `handlers`: RPC dispatch and the daemon methods
+//! - `documents`: path confinement and document synchronization
+//! - `pool` and `session`: warm language servers and their eviction
+
+mod config;
+mod connection;
+mod documents;
+mod handlers;
+mod lifecycle;
+mod pool;
+mod session;
+
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use tokio::sync::watch;
+
+use self::pool::SessionPool;
+use crate::daemon::logger::FileLogger;
+
+pub use self::config::{
+    parse_idle_timeout_secs, resolve_idle_timeout_from_env, DaemonConfig,
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL, DEFAULT_MAX_CHILD_RSS_BYTES,
+    DEFAULT_MAX_WORKSPACES, IDLE_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS,
+};
+pub use self::documents::confine_daemon_file_path;
+pub use self::handlers::ActiveWorkspaceInfo;
+pub use self::lifecycle::run_foreground_daemon;
+pub use self::pool::WorkspaceLru;
+
+/// Shared daemon state handling multi-workspace LSP routing, watchdogs, and shutdown.
+pub struct DaemonState {
+    config: DaemonConfig,
+    logger: FileLogger,
+    started_at: Instant,
+    last_activity: Mutex<Instant>,
+    pool: Mutex<SessionPool>,
+    shutdown_tx: watch::Sender<bool>,
+    connections_accepted: AtomicU64,
+    open_connections: watch::Sender<usize>,
+    #[cfg(windows)]
+    job_object: Option<Arc<crate::ipc::windows::ChildJobObject>>,
+}
+
+/// Locks daemon bookkeeping, which every critical section leaves in a consistent state.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl DaemonState {
+    pub fn new(config: DaemonConfig, logger: FileLogger) -> (Arc<Self>, watch::Receiver<bool>) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        #[cfg(windows)]
+        let job_object = match crate::ipc::windows::ChildJobObject::create() {
+            Ok(job) => Some(Arc::new(job)),
+            Err(err) => {
+                logger.warn(
+                    "daemon:init",
+                    &format!("failed to create Win32 Job Object: {err}"),
+                );
+                None
+            }
+        };
+
+        let now = Instant::now();
+        let state = Arc::new(Self {
+            pool: Mutex::new(SessionPool::new(config.max_workspaces)),
+            config,
+            logger,
+            started_at: now,
+            last_activity: Mutex::new(now),
+            shutdown_tx,
+            connections_accepted: AtomicU64::new(0),
+            open_connections: watch::Sender::new(0),
+            #[cfg(windows)]
+            job_object,
+        });
+        (state, shutdown_rx)
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    fn record_activity(&self) {
+        *lock(&self.last_activity) = Instant::now();
+    }
+}

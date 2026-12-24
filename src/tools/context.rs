@@ -45,7 +45,10 @@ pub async fn execute_context(
     let (abs, workspace_root) = confine_to_current_workspace(file)?;
     let content = fs::read_to_string(&abs)?;
     let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
-        FastLspError::Protocol(format!("symbol '{symbol}' not found in {}", abs.display()))
+        FastLspError::SymbolNotFound {
+            symbol: symbol.to_string(),
+            file: abs.display().to_string(),
+        }
     })?;
 
     let resp = backend

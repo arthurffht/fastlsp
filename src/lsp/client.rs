@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -101,7 +101,8 @@ impl ProgressTracker {
         self.last_message.as_deref()
     }
 
-    pub fn active_token_count(&self) -> usize {
+    #[cfg(test)]
+    fn active_token_count(&self) -> usize {
         self.active_tokens.len()
     }
 
@@ -721,8 +722,11 @@ impl LspClient {
         self.child_pid
     }
 
-    pub fn diagnostics_store(&self) -> Arc<Mutex<DiagnosticsStore>> {
-        Arc::clone(&self.connection.diagnostics)
+    pub(crate) fn lock_diagnostics(&self) -> Result<MutexGuard<'_, DiagnosticsStore>> {
+        self.connection
+            .diagnostics
+            .lock()
+            .map_err(|_| FastLspError::Protocol("diagnostics store lock poisoned".to_string()))
     }
 
     pub fn readiness(&self) -> ServerReadiness {

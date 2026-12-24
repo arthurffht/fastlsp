@@ -231,8 +231,8 @@ impl DocumentSyncState {
         self.documents.remove(path);
     }
 
-    /// Returns the number of currently tracked documents.
-    pub fn tracked_count(&self) -> usize {
+    #[cfg(test)]
+    fn tracked_count(&self) -> usize {
         self.documents.len()
     }
 }

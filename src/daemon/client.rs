@@ -8,7 +8,7 @@ use tokio::time::sleep;
 
 use crate::daemon::logger::FileLogger;
 use crate::daemon::server::{DaemonConfig, DaemonState};
-use crate::error::{FastLspError, Result};
+use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
     read_frame, write_frame, HandshakeAction, HandshakeRequest, HandshakeResponse, IpcRequest,
     IpcResponse,
@@ -36,7 +36,7 @@ impl DaemonConnection {
         write_frame(&mut stream, &HandshakeRequest::current()).await?;
         let reply: HandshakeResponse = read_frame(&mut stream)
             .await?
-            .ok_or_else(|| closed_by_daemon("during the handshake"))?;
+            .ok_or(DaemonError::ClosedDuringHandshake)?;
 
         if reply.action == HandshakeAction::ClientOutdated {
             return Err(FastLspError::ClientOutdated {
@@ -85,12 +85,13 @@ impl DaemonConnection {
         write_frame(&mut self.stream, &request).await?;
         let response: IpcResponse = read_frame(&mut self.stream)
             .await?
-            .ok_or_else(|| closed_by_daemon("before responding"))?;
+            .ok_or(DaemonError::ClosedBeforeResponse)?;
         if response.id != request.id {
-            return Err(FastLspError::Protocol(format!(
-                "daemon answered request {} instead of {}",
-                response.id, request.id
-            )));
+            return Err(DaemonError::ResponseMismatch {
+                expected: request.id,
+                received: response.id,
+            }
+            .into());
         }
         match response.error {
             Some(err) => Err(FastLspError::DaemonRpc {
@@ -102,16 +103,12 @@ impl DaemonConnection {
     }
 }
 
-fn closed_by_daemon(when: &str) -> FastLspError {
-    FastLspError::DaemonUnavailable(format!("the daemon closed the connection {when}"))
-}
-
 /// Returns true when the connection broke, as opposed to the daemon rejecting the request.
 /// Tool requests only read, so they can safely be sent again on a new connection.
 fn is_connection_lost(err: &FastLspError) -> bool {
     matches!(
         err,
-        FastLspError::Io(_) | FastLspError::DaemonUnavailable(_)
+        FastLspError::Io(_) | FastLspError::Daemon(DaemonError::ClosedBeforeResponse)
     )
 }
 
@@ -223,9 +220,7 @@ async fn ensure_daemon_started() -> Result<()> {
         }
     }
 
-    Err(FastLspError::DaemonUnavailable(
-        "timed out waiting for background fastlsp daemon to accept connections".to_string(),
-    ))
+    Err(DaemonError::StartTimeout.into())
 }
 
 async fn execute_in_process_fallback(method: &str, params: Value) -> Result<Value> {

@@ -197,11 +197,6 @@ pub fn print_config_snippet(format: PrintConfigFormat) -> String {
     render_config_snippet(format)
 }
 
-/// Executes install or uninstall across all selected Tier-1 client targets.
-pub fn run_install(opts: &InstallOptions) -> Result<Vec<ClientOperationReport>> {
-    Ok(run_install_full(opts)?.clients)
-}
-
 /// Executes install or uninstall across selected client targets and platform shortcuts.
 pub fn run_install_full(opts: &InstallOptions) -> Result<InstallRunReport> {
     let home = resolve_home_dir(opts.home_dir.as_deref())?;
@@ -518,17 +513,6 @@ fn diff_lines<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
         j += 1;
     }
     ops
-}
-
-/// Formats human-readable summary lines for `fastlsp install`.
-pub fn format_install_reports(reports: &[ClientOperationReport], dry_run: bool) -> String {
-    format_install_run_report(
-        &InstallRunReport {
-            clients: reports.to_vec(),
-            shortcut: None,
-        },
-        dry_run,
-    )
 }
 
 /// Formats human-readable summary and dry-run diff previews for `fastlsp install`.

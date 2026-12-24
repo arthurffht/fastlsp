@@ -186,10 +186,7 @@ impl LspClient {
             }
 
             let observation = {
-                let store = self.diagnostics_store();
-                let store = store.lock().map_err(|_| {
-                    FastLspError::Protocol("diagnostics store lock poisoned".to_string())
-                })?;
+                let store = self.lock_diagnostics()?;
                 Observation {
                     pull,
                     fresh_push: store.has_fresh_push(
@@ -231,10 +228,7 @@ impl LspClient {
             return pulled.map(|()| PullOutcome::Unavailable);
         }
 
-        let store = self.diagnostics_store();
-        let mut store = store
-            .lock()
-            .map_err(|_| FastLspError::Protocol("diagnostics store lock poisoned".to_string()))?;
+        let mut store = self.lock_diagnostics()?;
         Ok(if pulled.is_err() {
             store.discard_pull(uri);
             PullOutcome::Unavailable
