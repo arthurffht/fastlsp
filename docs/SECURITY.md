@@ -29,7 +29,7 @@ Each connection starts with a version handshake, and a daemon left over from an 
 
 fastlsp sends no telemetry and makes no outbound connections. The language servers it starts are separate programs with their own behavior.
 
-`fastlsp ui` is the only command that opens a TCP port. It binds to `127.0.0.1`, runs until you stop it, and has no authentication. While it runs, other programs on the machine can read the recorded stats, including workspace paths, and reset them. The page loads nothing from other hosts.
+`fastlsp ui` is the only command that opens a TCP port. It binds to `127.0.0.1`, validates the `Host` header against loopback addresses, rejects cross-site `POST /api/reset` requests, runs until you stop it, and has no authentication. While it runs, other programs on the machine can read the recorded stats, including workspace paths, and reset them. The page loads nothing from other hosts.
 
 ## Data on disk
 

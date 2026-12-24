@@ -55,13 +55,15 @@ pub struct UiStatusResponse {
 
 struct UiContext {
     cwd: PathBuf,
+    port: u16,
     servers_cache: AsyncMutex<Option<(Instant, Vec<ServerDetection>)>>,
 }
 
 impl UiContext {
-    fn new(cwd: PathBuf) -> Self {
+    fn new(cwd: PathBuf, port: u16) -> Self {
         Self {
             cwd,
+            port,
             servers_cache: AsyncMutex::new(None),
         }
     }
@@ -121,7 +123,7 @@ impl UiServer {
 
     /// Serves incoming HTTP/1.1 requests until `shutdown` transitions to `true`.
     pub async fn serve_until(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-        let ctx = Arc::new(UiContext::new(self.cwd));
+        let ctx = Arc::new(UiContext::new(self.cwd, self.local_addr.port()));
 
         loop {
             tokio::select! {
@@ -208,7 +210,7 @@ async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> s
         Ok(None) | Err(_) => return Ok(()),
     };
 
-    let Some((method, path)) = parse_request_line(&raw_request) else {
+    let Some(req) = parse_http_request(&raw_request) else {
         write_http_response(
             &mut stream,
             "400 Bad Request",
@@ -220,7 +222,19 @@ async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> s
         return Ok(());
     };
 
-    match (method, path) {
+    if !check_host(&req, ctx.port) {
+        write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json; charset=utf-8",
+            br#"{"error":"forbidden"}"#,
+            req.method == "HEAD",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    match (req.method, req.path) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_http_response(
                 &mut stream,
@@ -267,31 +281,44 @@ async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> s
             )
             .await?;
         }
-        ("POST", "/api/reset") => match reset_default_ledger() {
-            Ok(cleared) => {
-                let body =
-                    serde_json::to_vec(&cleared.into_snapshot()).unwrap_or_else(|_| b"{}".to_vec());
+        ("POST", "/api/reset") => {
+            if !check_reset_csrf(&req, ctx.port) {
                 write_http_response(
                     &mut stream,
-                    "200 OK",
+                    "403 Forbidden",
                     "application/json; charset=utf-8",
-                    &body,
+                    br#"{"error":"forbidden"}"#,
                     false,
                 )
                 .await?;
+                return Ok(());
             }
-            Err(err) => {
-                let payload = json!({ "error": err.to_string() }).to_string();
-                write_http_response(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    "application/json; charset=utf-8",
-                    payload.as_bytes(),
-                    false,
-                )
-                .await?;
+            match reset_default_ledger() {
+                Ok(cleared) => {
+                    let body = serde_json::to_vec(&cleared.into_snapshot())
+                        .unwrap_or_else(|_| b"{}".to_vec());
+                    write_http_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        false,
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    let payload = json!({ "error": err.to_string() }).to_string();
+                    write_http_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json; charset=utf-8",
+                        payload.as_bytes(),
+                        false,
+                    )
+                    .await?;
+                }
             }
-        },
+        }
         _ => {
             write_http_response(
                 &mut stream,
@@ -417,15 +444,109 @@ async fn read_http_head(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8
     Ok(Some(buf))
 }
 
-fn parse_request_line(raw: &[u8]) -> Option<(&str, &str)> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let first_line = text.lines().next()?.trim();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderField<'a> {
+    Missing,
+    Single(&'a str),
+    Duplicate,
+}
+
+impl<'a> HeaderField<'a> {
+    fn record(&mut self, value: &'a str) {
+        *self = match *self {
+            HeaderField::Missing => HeaderField::Single(value),
+            HeaderField::Single(_) | HeaderField::Duplicate => HeaderField::Duplicate,
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    host: HeaderField<'a>,
+    origin: HeaderField<'a>,
+    sec_fetch_site: HeaderField<'a>,
+}
+
+fn parse_http_request(raw: &[u8]) -> Option<ParsedRequest<'_>> {
+    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let first_line = lines.next()?;
+    if first_line.contains('\r') || first_line.contains('\n') {
+        return None;
+    }
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?;
     let target = parts.next()?;
-    let _version = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some() || !version.starts_with("HTTP/") {
+        return None;
+    }
     let path = target.split('?').next().unwrap_or(target);
-    Some((method, path))
+
+    let mut host = HeaderField::Missing;
+    let mut origin = HeaderField::Missing;
+    let mut sec_fetch_site = HeaderField::Missing;
+
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return None;
+        }
+        let (name, value) = line.split_once(':')?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("host") {
+            host.record(value);
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin.record(value);
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site.record(value);
+        }
+    }
+
+    Some(ParsedRequest {
+        method,
+        path,
+        host,
+        origin,
+        sec_fetch_site,
+    })
+}
+
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    host == format!("127.0.0.1:{port}")
+        || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        || host == format!("[::1]:{port}")
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let Some(host) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    is_allowed_host(host, port)
+}
+
+fn is_allowed_sec_fetch_site(value: &str) -> bool {
+    matches!(value, "same-origin" | "none")
+}
+
+fn check_host(req: &ParsedRequest<'_>, port: u16) -> bool {
+    matches!(req.host, HeaderField::Single(host) if is_allowed_host(host, port))
+}
+
+fn check_reset_csrf(req: &ParsedRequest<'_>, port: u16) -> bool {
+    let origin_ok = match req.origin {
+        HeaderField::Missing => true,
+        HeaderField::Single(origin) => is_allowed_origin(origin, port),
+        HeaderField::Duplicate => false,
+    };
+    let fetch_site_ok = match req.sec_fetch_site {
+        HeaderField::Missing => true,
+        HeaderField::Single(site) => is_allowed_sec_fetch_site(site),
+        HeaderField::Duplicate => false,
+    };
+    origin_ok && fetch_site_ok
 }
 
 async fn write_http_response(
@@ -461,22 +582,130 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_http_request_lines_with_and_without_query_string() {
+    fn parses_http_requests_and_headers_without_reading_body() {
+        let req = parse_http_request(
+            b"GET /api/stats?t=123 HTTP/1.1\r\nHost: 127.0.0.1:4747\r\n\r\nOrigin: http://evil.example\r\n",
+        )
+        .unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/api/stats");
+        assert_eq!(req.host, HeaderField::Single("127.0.0.1:4747"));
+        assert_eq!(req.origin, HeaderField::Missing);
+
+        let reset = parse_http_request(
+            b"POST /api/reset HTTP/1.1\r\nhost: localhost:4747\r\nORIGIN: http://localhost:4747\r\nsec-fetch-site: same-origin\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(reset.method, "POST");
+        assert_eq!(reset.path, "/api/reset");
+        assert_eq!(reset.host, HeaderField::Single("localhost:4747"));
+        assert_eq!(reset.origin, HeaderField::Single("http://localhost:4747"));
+        assert_eq!(reset.sec_fetch_site, HeaderField::Single("same-origin"));
+
+        let dup = parse_http_request(
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nHost: evil.example:4747\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(dup.host, HeaderField::Duplicate);
+        assert!(!check_host(&dup, 4747));
+
+        assert_eq!(parse_http_request(b"INVALID"), None);
         assert_eq!(
-            parse_request_line(b"GET /api/stats?t=123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
-            Some(("GET", "/api/stats"))
+            parse_http_request(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:4747\r\n"),
+            None
         );
-        assert_eq!(
-            parse_request_line(b"POST /api/reset HTTP/1.1\r\n\r\n"),
-            Some(("POST", "/api/reset"))
-        );
-        assert_eq!(parse_request_line(b"INVALID"), None);
+    }
+
+    #[test]
+    fn validates_loopback_hosts_origins_and_fetch_site() {
+        for host in [
+            "127.0.0.1:4747",
+            "localhost:4747",
+            "LOCALHOST:4747",
+            "[::1]:4747",
+        ] {
+            assert!(is_allowed_host(host, 4747), "expected allowed host: {host}");
+        }
+        for host in [
+            "",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "127.0.0.1:4748",
+            "127.0.0.1:04747",
+            "evil.example:4747",
+            "127.0.0.1.evil.example:4747",
+            "localhost.evil.example:4747",
+        ] {
+            assert!(
+                !is_allowed_host(host, 4747),
+                "expected rejected host: {host}"
+            );
+        }
+
+        for origin in [
+            "http://127.0.0.1:4747",
+            "http://localhost:4747",
+            "http://[::1]:4747",
+        ] {
+            assert!(
+                is_allowed_origin(origin, 4747),
+                "expected allowed origin: {origin}"
+            );
+        }
+        for origin in [
+            "",
+            "null",
+            "https://127.0.0.1:4747",
+            "http://127.0.0.1:4747/",
+            "http://127.0.0.1:4748",
+            "http://evil.example",
+            "http://127.0.0.1:4747.evil.example",
+        ] {
+            assert!(
+                !is_allowed_origin(origin, 4747),
+                "expected rejected origin: {origin}"
+            );
+        }
+
+        assert!(is_allowed_sec_fetch_site("same-origin"));
+        assert!(is_allowed_sec_fetch_site("none"));
+        for site in ["", "cross-site", "same-site", "SAME-ORIGIN"] {
+            assert!(
+                !is_allowed_sec_fetch_site(site),
+                "expected rejected Sec-Fetch-Site: {site}"
+            );
+        }
+
+        let no_browser_headers =
+            parse_http_request(b"POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:4747\r\n\r\n")
+                .unwrap();
+        assert!(check_reset_csrf(&no_browser_headers, 4747));
+
+        let same_origin = parse_http_request(
+            b"POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nOrigin: http://127.0.0.1:4747\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+        )
+        .unwrap();
+        assert!(check_reset_csrf(&same_origin, 4747));
+
+        let cross_origin = parse_http_request(
+            b"POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+        )
+        .unwrap();
+        assert!(!check_reset_csrf(&cross_origin, 4747));
+
+        let cross_site = parse_http_request(
+            b"POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:4747\r\nOrigin: http://127.0.0.1:4747\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        )
+        .unwrap();
+        assert!(!check_reset_csrf(&cross_site, 4747));
     }
 
     #[tokio::test]
     async fn ui_server_binds_strictly_to_loopback_and_serves_routes() {
         let server = UiServer::bind(0).await.unwrap();
         let addr = server.local_addr();
+        let port = addr.port();
         assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
 
         let (tx, rx) = watch::channel(false);
@@ -484,13 +713,26 @@ mod tests {
             server.serve_until(rx).await.unwrap();
         });
 
-        let root_resp = raw_http_request(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
-        assert!(root_resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(root_resp.contains("text/html; charset=utf-8"));
-        assert!(root_resp.contains("fastlsp"));
+        for host in [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            let root_resp =
+                raw_http_request(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+            assert!(
+                root_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "expected 200 for Host {host}, got: {root_resp}"
+            );
+            assert!(root_resp.contains("text/html; charset=utf-8"));
+            assert!(root_resp.contains("fastlsp"));
+        }
 
-        let stats_resp =
-            raw_http_request(addr, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        let stats_resp = raw_http_request(
+            addr,
+            &format!("GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
         assert!(stats_resp.starts_with("HTTP/1.1 200 OK\r\n"));
         let stats_body = stats_resp.split("\r\n\r\n").nth(1).unwrap();
         let parsed: Value = serde_json::from_str(stats_body).unwrap();
@@ -508,10 +750,44 @@ mod tests {
 
         let missing = raw_http_request(
             addr,
-            "GET /does-not-exist HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &format!("GET /does-not-exist HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
         )
         .await;
         assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        // DNS rebinding / invalid Host checks fail with 403 across all routes.
+        for req in [
+            "GET / HTTP/1.1\r\n\r\n".to_string(),
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_string(),
+            format!("GET /api/stats HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+            format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                port.wrapping_add(1)
+            ),
+            format!("POST /api/reset HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+            format!("GET /does-not-exist HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+        ] {
+            let resp = raw_http_request(addr, &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "expected 403 for {req:?}, got: {resp}"
+            );
+        }
+
+        // Cross-site POST /api/reset fails with 403.
+        for req in [
+            format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\n\r\n"),
+            format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: null\r\n\r\n"),
+            format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://127.0.0.1:{port}\r\n\r\n"),
+            format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"),
+            format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-site\r\n\r\n"),
+        ] {
+            let resp = raw_http_request(addr, &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "expected 403 for {req:?}, got: {resp}"
+            );
+        }
 
         let _ = tx.send(true);
         let _ = handle.await;

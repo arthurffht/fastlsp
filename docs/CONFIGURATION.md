@@ -132,7 +132,7 @@ The ledger keeps running totals and the last 50 calls.
 
 - **Client** comes from the name an MCP client sends when it connects, or from environment variables and parent processes. Set `FASTLSP_CLIENT` to choose the label yourself.
 - **Tokens saved** covers `outline` and `context` only. It is the size of the file minus the size of the output, divided by 4. A call that returns more than the file counts as zero.
-- **Time saved** needs a baseline. `fastlsp bench` times the CLI checker once for the workspace: `cargo check`, `tsc --noEmit`, `pyright` or `go vet`. Every later call in that workspace, whichever tool it uses, is credited with that time minus its own duration.
+- **Time saved** needs a baseline. `fastlsp bench` times the CLI checker once for the workspace: `cargo check`, `tsc --noEmit`, `pyright` or `go vet`. Each later `check` or `hook` call in that workspace is credited with that time minus its own duration; other tools are not counted toward time saved.
 
 ## Files
 

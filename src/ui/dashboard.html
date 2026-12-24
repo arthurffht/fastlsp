@@ -184,8 +184,8 @@ dialog div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16p
         "outline and context output compared with the size of the raw file, at 4 bytes per token. Calls that returned more than the raw file count as zero.") +
       kpi("Time saved", hasTime(s) ? span(s.total_saved_ms) : DASH,
         !s.has_measured_baseline ? "Run <code>fastlsp bench</code> in a repo to measure CLI baseline"
-          : hasTime(s) ? "against " + plural(count, "measured CLI baseline") : "baseline measured, counting from the next call",
-        "Each call's duration compared with the CLI check time that fastlsp bench measured in the same workspace."));
+          : hasTime(s) ? "against " + plural(count, "measured CLI baseline") : "baseline measured, counting from the next check or hook",
+        "Each check or hook call's duration compared with the CLI check time that fastlsp bench measured in the same workspace."));
   }
 
   function renderBreakdown(id, map, label, isClient) {

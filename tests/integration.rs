@@ -770,8 +770,11 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
     let port: u16 = port_str.parse().expect("valid ephemeral TCP port");
     assert!(port > 0);
 
-    // 1. GET / returns 200 OK with embedded HTML dashboard.
-    let (root_head, root_body) = send_http_1_1(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    // 1. GET / returns 200 OK with embedded HTML dashboard for allowed loopback Hosts.
+    let (root_head, root_body) = send_http_1_1(
+        port,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
     assert!(root_head.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(root_head.contains("Content-Type: text/html; charset=utf-8"));
     assert!(root_head.contains("Cache-Control: no-store"));
@@ -779,8 +782,10 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
     assert!(root_body.contains("Copy shareable summary"));
 
     // 2. GET /api/stats returns seeded StatsLedger JSON + computed metrics.
-    let (stats_head, stats_body) =
-        send_http_1_1(port, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    let (stats_head, stats_body) = send_http_1_1(
+        port,
+        &format!("GET /api/stats HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+    );
     assert!(stats_head.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(stats_head.contains("Content-Type: application/json; charset=utf-8"));
     let stats_json: Value = serde_json::from_str(&stats_body).expect("valid /api/stats JSON");
@@ -791,8 +796,10 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
     assert!(stats_json["token_reduction_pct"].as_f64().unwrap() > 0.0);
 
     // 3. GET /api/status returns valid live daemon + detected servers JSON.
-    let (status_head, status_body) =
-        send_http_1_1(port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    let (status_head, status_body) = send_http_1_1(
+        port,
+        &format!("GET /api/status HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
+    );
     assert!(status_head.starts_with("HTTP/1.1 200 OK\r\n"));
     let status_json: Value = serde_json::from_str(&status_body).expect("valid /api/status JSON");
     assert_eq!(status_json["binary_version"], fastlsp::BINARY_VERSION);
@@ -800,17 +807,49 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
     assert!(status_json["active_workspaces"].is_array());
     assert!(status_json["detected_servers"].is_array());
 
-    // 4. POST /api/reset resets the ledger cleanly.
+    // 4. DNS rebinding and cross-site POST /api/reset are rejected with 403 and do not reset.
+    for rejected in [
+        format!("GET /api/stats HTTP/1.1\r\nHost: attacker.example:{port}\r\n\r\n"),
+        "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_string(),
+        format!(
+            "POST /api/reset HTTP/1.1\r\nHost: attacker.example:{port}\r\nContent-Length: 0\r\n\r\n"
+        ),
+        format!(
+            "POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://attacker.example\r\nContent-Length: 0\r\n\r\n"
+        ),
+        format!(
+            "POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
+        ),
+    ] {
+        let (head, _) = send_http_1_1(port, &rejected);
+        assert!(
+            head.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for {rejected:?}, got: {head}"
+        );
+    }
+    let (_, still_seeded_body) = send_http_1_1(
+        port,
+        &format!("GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
+    let still_seeded: Value = serde_json::from_str(&still_seeded_body).expect("valid JSON");
+    assert_eq!(still_seeded["total_calls"], 1);
+
+    // 5. Same-origin POST /api/reset resets the ledger cleanly.
     let (reset_head, reset_body) = send_http_1_1(
         port,
-        "POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        &format!(
+            "POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n"
+        ),
     );
     assert!(reset_head.starts_with("HTTP/1.1 200 OK\r\n"));
     let reset_json: Value = serde_json::from_str(&reset_body).expect("valid /api/reset JSON");
     assert_eq!(reset_json["total_calls"], 0);
 
-    // 5. GET /nope returns 404 Not Found.
-    let (missing_head, _) = send_http_1_1(port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    // 6. GET /nope returns 404 Not Found.
+    let (missing_head, _) = send_http_1_1(
+        port,
+        &format!("GET /nope HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    );
     assert!(missing_head.starts_with("HTTP/1.1 404 Not Found\r\n"));
 }
 

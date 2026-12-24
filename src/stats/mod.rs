@@ -121,10 +121,13 @@ impl StatsLedger {
 
     /// Appends a measured call record into cumulative totals, breakdowns, and the 50-entry ring buffer.
     pub fn record(&mut self, mut record: CallRecord) {
-        let baseline = self
-            .workspace_baselines
-            .get(&record.workspace)
-            .map(|b| b.baseline_ms);
+        let baseline = if is_check_comparable_tool(&record.tool) {
+            self.workspace_baselines
+                .get(&record.workspace)
+                .map(|b| b.baseline_ms)
+        } else {
+            None
+        };
         record.saved_ms = baseline.map(|ms| ms.saturating_sub(record.duration_ms));
         let time_saved_ms = record.saved_ms.unwrap_or_default();
         record.tokens_saved = tokens_saved(record.raw_bytes, record.output_bytes);
@@ -441,6 +444,11 @@ pub(crate) fn record_baseline(
     );
     ledger.has_measured_baseline = true;
     save_ledger_atomic(path, &ledger)
+}
+
+// Only `check` and `hook` replace a cold CLI checker run measured by `fastlsp bench`.
+fn is_check_comparable_tool(tool: &str) -> bool {
+    matches!(tool, "check" | "hook")
 }
 
 // Convert only measured byte reductions to four-byte token equivalents.
@@ -818,6 +826,111 @@ mod tests {
         assert_eq!(snap.token_reduction_pct, 80.0);
         assert_eq!(snap.ledger.total_saved_ms, 0);
         assert_eq!(snap.ledger.total_tokens_saved, 800);
+    }
+
+    #[test]
+    fn time_saved_only_counts_check_and_hook_against_measured_baseline() {
+        let mut ledger = StatsLedger::new(1_700_000_000_000);
+        ledger.workspace_baselines.insert(
+            "/repo/measured".to_string(),
+            WorkspaceBaseline {
+                baseline_ms: 1_000,
+                command: "cargo check".to_string(),
+                timestamp_unix_ms: 1_700_000_000_000,
+            },
+        );
+        ledger.has_measured_baseline = true;
+
+        let make =
+            |idx: u64, tool: &str, workspace: &str, language: &str, client: &str, duration_ms| {
+                CallRecord {
+                    timestamp_unix_ms: 1_700_000_000_000 + idx * 1_000,
+                    tool: tool.to_string(),
+                    workspace: workspace.to_string(),
+                    language: language.to_string(),
+                    duration_ms,
+                    saved_ms: None,
+                    client: client.to_string(),
+                    output_bytes: 100,
+                    raw_bytes: None,
+                    tokens_saved: 0,
+                }
+            };
+
+        ledger.record(make(
+            1,
+            "check",
+            "/repo/measured",
+            "rust",
+            "Claude Code",
+            50,
+        ));
+        ledger.record(make(
+            2,
+            "hook",
+            "/repo/measured",
+            "rust",
+            "Claude Code",
+            100,
+        ));
+        ledger.record(make(
+            3,
+            "outline",
+            "/repo/measured",
+            "rust",
+            "Claude Code",
+            10,
+        ));
+        ledger.record(make(
+            4,
+            "impact",
+            "/repo/measured",
+            "typescript",
+            "Codex",
+            15,
+        ));
+        ledger.record(make(5, "context", "/repo/measured", "python", "CLI", 20));
+        ledger.record(make(6, "check", "/repo/unmeasured", "go", "CLI", 30));
+        ledger.record(make(7, "hook", "/repo/unmeasured", "go", "CLI", 40));
+        ledger.record(make(
+            8,
+            "check",
+            "/repo/measured",
+            "rust",
+            "Claude Code",
+            1_200,
+        ));
+
+        assert_eq!(ledger.recent_calls[0].saved_ms, Some(950));
+        assert_eq!(ledger.recent_calls[1].saved_ms, Some(900));
+        assert_eq!(ledger.recent_calls[2].saved_ms, None);
+        assert_eq!(ledger.recent_calls[3].saved_ms, None);
+        assert_eq!(ledger.recent_calls[4].saved_ms, None);
+        assert_eq!(ledger.recent_calls[5].saved_ms, None);
+        assert_eq!(ledger.recent_calls[6].saved_ms, None);
+        assert_eq!(ledger.recent_calls[7].saved_ms, Some(0));
+
+        assert_eq!(ledger.total_calls, 8);
+        assert_eq!(ledger.total_baseline_ms, 3_000);
+        assert_eq!(ledger.total_saved_ms, 1_850);
+
+        assert_eq!(ledger.by_tool["check"].time_saved_ms, 950);
+        assert_eq!(ledger.by_tool["hook"].time_saved_ms, 900);
+        assert_eq!(ledger.by_tool["outline"].time_saved_ms, 0);
+        assert_eq!(ledger.by_tool["impact"].time_saved_ms, 0);
+        assert_eq!(ledger.by_tool["context"].time_saved_ms, 0);
+
+        assert_eq!(ledger.by_language["rust"].time_saved_ms, 1_850);
+        assert_eq!(ledger.by_language["typescript"].time_saved_ms, 0);
+        assert_eq!(ledger.by_language["python"].time_saved_ms, 0);
+        assert_eq!(ledger.by_language["go"].time_saved_ms, 0);
+
+        assert_eq!(ledger.by_client["Claude Code"].time_saved_ms, 1_850);
+        assert_eq!(ledger.by_client["Codex"].time_saved_ms, 0);
+        assert_eq!(ledger.by_client["CLI"].time_saved_ms, 0);
+
+        assert_eq!(ledger.by_workspace["/repo/measured"].time_saved_ms, 1_850);
+        assert_eq!(ledger.by_workspace["/repo/unmeasured"].time_saved_ms, 0);
     }
 
     #[test]

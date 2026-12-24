@@ -94,7 +94,7 @@ On Windows, running `fastlsp` with no arguments opens the dashboard. Both comman
 - **No telemetry.** Calls are recorded in a JSON file on your machine, and the dashboard only listens on `127.0.0.1`.
 - **Usage by agent and workspace.** See which client made each call, in which project, and how long it took.
 - **Tokens saved** compares the size of `outline` and `context` output with the size of the file on disk, at 4 bytes per token.
-- **Time saved** stays empty until you run `fastlsp bench` in a workspace. After that, each call there is compared with the CLI check time measured by that run.
+- **Time saved** stays empty until you run `fastlsp bench` in a workspace. After that, each `check` or `hook` call there is compared with the CLI check time measured by that run.
 
 ## When not to use fastlsp
 
