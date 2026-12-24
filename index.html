@@ -208,13 +208,13 @@ footer nav { margin: 0; }
 <body>
 <div class="wrap">
   <header class="top">
-    <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.5.0</span></a>
+    <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.6.0</span></a>
     <nav aria-label="Main">
       <a href="#benchmarks">Benchmarks</a>
       <a href="#dashboard">Dashboard</a>
       <a href="#install">Install</a>
       <a href="https://github.com/arthurffht/fastlsp">GitHub</a>
-      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.5.0">Release v0.5.0</a>
+      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.6.0">Release v0.6.0</a>
     </nav>
   </header>
 
@@ -224,7 +224,7 @@ footer nav { margin: 0; }
       <p class="lede">fastlsp is a persistent polyglot LSP daemon and MCP server. One static Rust binary under 2&nbsp;MiB, 4&nbsp;semantic tools, ~268 schema tokens.</p>
       <div class="cta">
         <a class="btn main" href="https://github.com/arthurffht/fastlsp">View on GitHub</a>
-        <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.5.0">Download v0.5.0</a>
+        <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.6.0">Download v0.6.0</a>
       </div>
 
       <div class="panel race" id="race" role="region" aria-label="Live benchmark race">
@@ -270,11 +270,11 @@ footer nav { margin: 0; }
         </div>
         <div role="tabpanel" id="p-unix" aria-labelledby="t-unix">
           <div class="cmd"><pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">macOS and Linux, x86_64 and ARM64, with SHA-256 verification. Then run <code>fastlsp doctor</code>. <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.5.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
+          <p class="hint">macOS and Linux, x86_64 and ARM64, with SHA-256 verification. Then run <code>fastlsp doctor</code>. <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.6.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
         </div>
         <div role="tabpanel" id="p-win" aria-labelledby="t-win">
           <div class="cmd"><pre tabindex="0"><code>irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">PowerShell for Windows x64 and ARM64 with SHA-256 verification. Direct downloads: <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.5.0/fastlsp-v0.5.0-x86_64-pc-windows-msvc.zip">x64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.5.0/fastlsp-v0.5.0-aarch64-pc-windows-msvc.zip">ARM64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.5.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
+          <p class="hint">PowerShell for Windows x64 and ARM64 with SHA-256 verification. Direct downloads: <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.6.0/fastlsp-v0.6.0-x86_64-pc-windows-msvc.zip">x64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.6.0/fastlsp-v0.6.0-aarch64-pc-windows-msvc.zip">ARM64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.6.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
         </div>
         <div role="tabpanel" id="p-brew" aria-labelledby="t-brew">
           <div class="cmd"><pre tabindex="0"><code>brew install arthurffht/tap/fastlsp</code></pre><button class="copy" type="button" hidden>Copy</button></div>
@@ -285,8 +285,8 @@ footer nav { margin: 0; }
           <p class="hint">Paste into any coding agent, or point it at <a href="llms.txt">llms.txt</a> for setup and tool schemas.</p>
         </div>
         <div role="tabpanel" id="p-cargo" aria-labelledby="t-cargo">
-          <div class="cmd"><pre tabindex="0"><code>cargo install --git https://github.com/arthurffht/fastlsp --tag v0.5.0 --locked</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">Builds the tagged v0.5.0 release from source.</p>
+          <div class="cmd"><pre tabindex="0"><code>cargo install --git https://github.com/arthurffht/fastlsp --tag v0.6.0 --locked</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+          <p class="hint">Builds the tagged v0.6.0 release from source.</p>
         </div>
       </div>
     </section>
