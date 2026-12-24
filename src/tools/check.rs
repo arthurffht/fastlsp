@@ -9,6 +9,12 @@ use crate::tools::{
     confine_to_current_workspace, find_representative_source_file, format_uri_display, ToolBackend,
 };
 
+/// Reported instead of a clean result while the server cannot vouch for the file yet.
+pub const INDEXING_MESSAGE: &str = "Server is still indexing; diagnostics not ready yet.";
+
+/// Appended to diagnostics that indexing may still extend or replace.
+const PARTIAL_RESULTS_MESSAGE: &str = "Server is still indexing; results may be incomplete.";
+
 /// Resolved target for a `check` invocation.
 #[derive(Debug, Clone)]
 pub struct CheckTarget {
@@ -92,15 +98,23 @@ pub fn enforce_check_cap(summary: &mut DiagnosticsSummary) {
 /// Formats `DiagnosticsSummary` into a compact, deterministic text report.
 pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> String {
     if summary.diagnostics.is_empty() {
-        return "No diagnostics.".to_string();
+        let message = if summary.indexing {
+            INDEXING_MESSAGE
+        } else {
+            "No diagnostics."
+        };
+        return message.to_string();
     }
 
-    let mut lines = Vec::with_capacity(summary.diagnostics.len() + 1);
+    let mut lines = Vec::with_capacity(summary.diagnostics.len() + 2);
     for diag in &summary.diagnostics {
         lines.push(format_diagnostic_line(diag, cwd));
     }
     if let Some(notice) = &summary.overflow_notice {
         lines.push(notice.clone());
+    }
+    if summary.indexing {
+        lines.push(PARTIAL_RESULTS_MESSAGE.to_string());
     }
     lines.join("\n")
 }
@@ -155,6 +169,7 @@ mod tests {
             total_count: 25,
             truncated_count: 0,
             overflow_notice: None,
+            indexing: false,
         };
         enforce_check_cap(&mut summary);
         assert_eq!(summary.diagnostics.len(), MAX_DIAGNOSTICS_CAP);
@@ -164,5 +179,17 @@ mod tests {
         let text = format_check_text(&summary, None);
         assert!(text.contains("[error]"));
         assert!(text.ends_with("...and 5 more"));
+
+        summary.indexing = true;
+        let text = format_check_text(&summary, None);
+        assert!(text.ends_with(PARTIAL_RESULTS_MESSAGE));
+    }
+
+    #[test]
+    fn empty_result_is_only_clean_when_server_is_not_indexing() {
+        let mut summary = DiagnosticsSummary::default();
+        assert_eq!(format_check_text(&summary, None), "No diagnostics.");
+        summary.indexing = true;
+        assert_eq!(format_check_text(&summary, None), INDEXING_MESSAGE);
     }
 }

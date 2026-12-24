@@ -23,6 +23,14 @@ pub enum FastLspError {
         client_version: String,
     },
 
+    #[error("a newer, incompatible fastlsp daemon is running: daemon(proto={daemon_protocol}, ver={daemon_version}) vs client(proto={client_protocol}, ver={client_version}); update this binary or run 'fastlsp stop' with the newer one")]
+    ClientOutdated {
+        daemon_protocol: u32,
+        daemon_version: String,
+        client_protocol: u32,
+        client_version: String,
+    },
+
     #[error("IPC permission denied (sandbox fallback required): {0}")]
     SandboxFallback(String),
 
@@ -43,6 +51,10 @@ pub enum FastLspError {
 
     #[error("LSP server error ({code}): {message}")]
     LspRpc { code: i64, message: String },
+
+    /// The language server process is gone; the request may succeed on a fresh session.
+    #[error("language server exited: {0}")]
+    ServerExited(String),
 
     #[error("operation timed out: {0}")]
     Timeout(String),

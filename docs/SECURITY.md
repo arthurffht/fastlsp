@@ -21,9 +21,9 @@ Servers are started directly and not through a shell. On Windows, executables ar
 The CLI and MCP server talk to the daemon over a channel limited to the current user.
 
 - **Windows:** a named pipe, `\\.\pipe\fastlsp-<user-hash>`, with an access list that contains only your user SID (`D:P(A;;GA;;;<USER_SID>)`).
-- **Linux and macOS:** a Unix domain socket with mode `0600` in a `0700` directory (`$XDG_RUNTIME_DIR/fastlsp` or `~/.cache/fastlsp`). A file lock serializes startup.
+- **Linux and macOS:** a Unix domain socket with mode `0600` in a `0700` directory (`$XDG_RUNTIME_DIR/fastlsp` or `~/.cache/fastlsp`). One file lock serializes startup, and another ensures that a second daemon never replaces the socket of a running one.
 
-Each connection starts with a version handshake, and a daemon left over from an older version is restarted. If a sandbox denies access to the channel, fastlsp runs the request inside its own process.
+Each connection starts with a version handshake, and a daemon left over from an older version is restarted. An older client never stops a newer daemon: it is served if both use the same protocol version and rejected otherwise. If a sandbox denies access to the channel, fastlsp runs the request inside its own process.
 
 ## Network
 
@@ -47,4 +47,4 @@ The [stats ledger](CONFIGURATION.md#files) records the tool, client name, worksp
 - IPC and LSP messages are capped at 64 MB.
 - At most three workspaces stay warm, and idle ones are shut down after 15 minutes.
 - A language server process that passes 2 GiB of memory is stopped.
-- On Windows, language servers belong to a job object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end when the daemon does.
+- On Windows, language servers belong to a job object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end when the daemon does. On Linux, the kernel sends them `SIGTERM` when the daemon dies (`PR_SET_PDEATHSIG`).

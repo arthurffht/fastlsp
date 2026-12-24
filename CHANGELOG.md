@@ -4,6 +4,27 @@ All notable changes to `fastlsp` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `fastlsp check` reports `Server is still indexing; diagnostics not ready yet.` instead of `No diagnostics.` when the server has not analyzed the file yet, and exposes an `indexing` field in its JSON output.
+
+### Changed
+
+- `check` waits for the server's own notifications instead of a fixed 80 ms delay, so results always belong to the latest edit when the server reports in time.
+- Checking a single file returns only that file's diagnostics, and checking a directory leaves out files outside the workspace, such as standard library sources.
+- Only a strictly newer client replaces a running daemon. An older binary is served by a newer daemon that speaks the same protocol instead of restarting it.
+
+### Fixed
+
+- An empty pull response no longer erases pushed diagnostics, such as `cargo check` errors from `rust-analyzer`. Edited files are also reported as saved, so those errors are refreshed after each edit.
+- Servers that reject `textDocument/diagnostic` are asked only once per session.
+- A language server that exits is detected immediately and replaced. Its cached diagnostics are never served, its pending requests fail at once, and `daemon --status` no longer lists it.
+- Edits that could not be delivered to the server are sent again, and files deleted from disk are closed and their diagnostics removed.
+- Every language server replaced after a branch switch or evicted for capacity is shut down.
+- On Unix, the background daemon no longer receives Ctrl-C from the terminal that started it, shuts down cleanly on `SIGTERM` and `SIGHUP`, and never takes over the socket of a running daemon. On Linux, language servers end when the daemon is killed.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

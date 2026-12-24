@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,10 @@ pub struct FileSnapshot {
     pub mtime: SystemTime,
     pub size: u64,
     pub version: i32,
+    /// Diagnostics store revision observed just before this version was sent.
+    pub push_baseline: u64,
+    /// When this version was sent to the language server.
+    pub sent_at: Instant,
 }
 
 /// Action required to bring a language server's view of a file up to date with disk.
@@ -56,8 +60,27 @@ pub enum SyncAction {
     },
 }
 
+/// A computed `SyncAction` plus the disk metadata to record once it has been sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSync {
+    pub action: SyncAction,
+    path: PathBuf,
+    mtime: SystemTime,
+    size: u64,
+}
+
+impl PendingSync {
+    /// Modification time of the file content being synced.
+    pub fn mtime(&self) -> SystemTime {
+        self.mtime
+    }
+}
+
 /// Tracks open documents via disk `mtime` and file `size` diffing so the daemon
 /// emits `textDocument/didOpen` or `textDocument/didChange` only when needed.
+///
+/// `diff_file` never changes the tracked state. Callers send the returned action and
+/// then `commit` it, so content the server never received is not recorded as synced.
 #[derive(Debug, Default)]
 pub struct DocumentSyncState {
     snapshots: HashMap<PathBuf, FileSnapshot>,
@@ -69,64 +92,76 @@ impl DocumentSyncState {
     }
 
     /// Computes whether `path` needs `didOpen`, `didChange`, or is already synced.
-    pub fn diff_file(&mut self, path: &Path, language: Language) -> Result<SyncAction> {
-        let canonical = fs::canonicalize(path)?;
-        let meta = fs::metadata(&canonical)?;
+    pub fn diff_file(&self, path: &Path, language: Language) -> Result<PendingSync> {
+        let path = fs::canonicalize(path)?;
+        let meta = fs::metadata(&path)?;
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let size = meta.len();
-        let uri = path_to_uri(&canonical)?;
+        let uri = path_to_uri(&path)?;
 
-        if let Some(prev) = self.snapshots.get(&canonical).copied() {
-            if prev.mtime == mtime && prev.size == size {
-                return Ok(SyncAction::Unchanged {
-                    uri,
-                    version: prev.version,
-                });
-            }
-
-            let text = fs::read_to_string(&canonical)?;
-            let next_version = prev.version.saturating_add(1);
-            self.snapshots.insert(
-                canonical,
-                FileSnapshot {
-                    mtime,
-                    size,
-                    version: next_version,
-                },
-            );
-            return Ok(SyncAction::Change {
+        let action = match self.snapshots.get(&path) {
+            Some(prev) if prev.mtime == mtime && prev.size == size => SyncAction::Unchanged {
                 uri,
-                version: next_version,
-                text,
-            });
-        }
-
-        let text = fs::read_to_string(&canonical)?;
-        let language_id = language.lsp_language_id(&canonical).to_string();
-        self.snapshots.insert(
-            canonical,
-            FileSnapshot {
-                mtime,
-                size,
-                version: 1,
+                version: prev.version,
             },
-        );
+            Some(prev) => SyncAction::Change {
+                uri,
+                version: prev.version.saturating_add(1),
+                text: fs::read_to_string(&path)?,
+            },
+            None => SyncAction::Open {
+                uri,
+                language_id: language.lsp_language_id(&path).to_string(),
+                version: 1,
+                text: fs::read_to_string(&path)?,
+            },
+        };
 
-        Ok(SyncAction::Open {
-            uri,
-            language_id,
-            version: 1,
-            text,
+        Ok(PendingSync {
+            action,
+            path,
+            mtime,
+            size,
         })
     }
 
-    /// Forces the next sync of `path` to re-read from disk (e.g., after watcher event).
-    pub fn invalidate(&mut self, path: &Path) {
-        if let Ok(canonical) = fs::canonicalize(path) {
-            self.snapshots.remove(&canonical);
-        } else {
-            self.snapshots.remove(path);
-        }
+    /// Records `pending` after its action was delivered and returns the current snapshot.
+    /// `push_baseline` is the diagnostics store revision read before sending.
+    pub fn commit(&mut self, pending: PendingSync, push_baseline: u64) -> FileSnapshot {
+        let version = match pending.action {
+            SyncAction::Open { version, .. } | SyncAction::Change { version, .. } => version,
+            SyncAction::Unchanged { version, .. } => {
+                if let Some(existing) = self.snapshots.get(&pending.path) {
+                    return *existing;
+                }
+                version
+            }
+        };
+        let snapshot = FileSnapshot {
+            mtime: pending.mtime,
+            size: pending.size,
+            version,
+            push_baseline,
+            sent_at: Instant::now(),
+        };
+        self.snapshots.insert(pending.path, snapshot);
+        snapshot
+    }
+
+    /// Returns tracked documents that no longer exist on disk.
+    pub fn deleted_files(&self) -> Vec<PathBuf> {
+        self.snapshots
+            .keys()
+            .filter(|path| {
+                fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Stops tracking `path`, so a later sync opens it again.
+    pub fn forget(&mut self, path: &Path) {
+        self.snapshots.remove(path);
     }
 
     /// Returns the number of currently tracked documents.
@@ -228,13 +263,63 @@ mod tests {
 
         let mut sync = DocumentSyncState::new();
         let first = sync.diff_file(&file, Language::Rust).unwrap();
-        assert!(matches!(first, SyncAction::Open { version: 1, .. }));
+        assert!(matches!(first.action, SyncAction::Open { version: 1, .. }));
+        let opened = sync.commit(first, 7);
 
         let second = sync.diff_file(&file, Language::Rust).unwrap();
-        assert!(matches!(second, SyncAction::Unchanged { version: 1, .. }));
+        assert!(matches!(
+            second.action,
+            SyncAction::Unchanged { version: 1, .. }
+        ));
+        // Committing a no-op keeps the baseline of the version the server has.
+        assert_eq!(sync.commit(second, 99), opened);
 
         fs::write(&file, "fn main() { println!(\"changed\"); }\n").unwrap();
         let third = sync.diff_file(&file, Language::Rust).unwrap();
-        assert!(matches!(third, SyncAction::Change { version: 2, .. }));
+        assert!(matches!(
+            third.action,
+            SyncAction::Change { version: 2, .. }
+        ));
+        assert_eq!(sync.commit(third, 9).push_baseline, 9);
+    }
+
+    #[test]
+    fn uncommitted_sync_is_retried_instead_of_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sample.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut sync = DocumentSyncState::new();
+        // A failed `didOpen` never commits, so the next attempt is still an open.
+        sync.diff_file(&file, Language::Rust).unwrap();
+        assert_eq!(sync.tracked_count(), 0);
+        let open = sync.diff_file(&file, Language::Rust).unwrap();
+        assert!(matches!(open.action, SyncAction::Open { version: 1, .. }));
+        sync.commit(open, 0);
+
+        // A failed `didChange` is likewise resent with the same version and content.
+        fs::write(&file, "fn main() { todo!() }\n").unwrap();
+        let lost = sync.diff_file(&file, Language::Rust).unwrap();
+        let retried = sync.diff_file(&file, Language::Rust).unwrap();
+        assert!(matches!(lost.action, SyncAction::Change { version: 2, .. }));
+        assert_eq!(lost, retried);
+    }
+
+    #[test]
+    fn deleted_files_are_reported_until_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("sample.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut sync = DocumentSyncState::new();
+        let open = sync.diff_file(&file, Language::Rust).unwrap();
+        sync.commit(open, 0);
+        assert!(sync.deleted_files().is_empty());
+
+        fs::remove_file(&file).unwrap();
+        let deleted = sync.deleted_files();
+        assert_eq!(deleted.len(), 1);
+        sync.forget(&deleted[0]);
+        assert_eq!(sync.tracked_count(), 0);
     }
 }

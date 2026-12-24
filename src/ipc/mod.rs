@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{FastLspError, Result};
+use crate::update::is_newer;
 
 #[cfg(unix)]
 pub mod unix;
@@ -35,10 +36,13 @@ impl HandshakeRequest {
 #[serde(rename_all = "snake_case")]
 pub enum HandshakeAction {
     Accepted,
+    /// The client is newer: the daemon shuts down so the client can replace it.
     RestartRequired,
+    /// The client is older and speaks another protocol: the daemon keeps running.
+    ClientOutdated,
 }
 
-/// Daemon's handshake reply indicating compatibility or requesting graceful restart on skew.
+/// Daemon's handshake reply indicating compatibility or how to resolve version skew.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeResponse {
     pub protocol_version: u32,
@@ -48,26 +52,32 @@ pub struct HandshakeResponse {
     pub action: HandshakeAction,
 }
 
-/// Evaluates whether the connecting shim matches the running daemon's protocol
-/// and binary versions. Version skew triggers graceful daemon shutdown and auto-restart.
+/// Evaluates how a daemon should treat a connecting shim of a possibly different version.
+///
+/// Only a strictly newer client replaces the daemon. An older binary elsewhere in `PATH`
+/// is served when it speaks the same protocol and turned away otherwise, so two installed
+/// versions never keep restarting each other's daemon.
 pub fn evaluate_handshake(
     request: &HandshakeRequest,
     daemon_protocol: u32,
     daemon_version: &str,
     daemon_pid: u32,
 ) -> HandshakeResponse {
-    let compatible =
-        request.protocol_version == daemon_protocol && request.binary_version == daemon_version;
+    let client_is_newer = is_newer(&request.binary_version, daemon_version)
+        || (request.binary_version == daemon_version && request.protocol_version > daemon_protocol);
+    let action = if client_is_newer {
+        HandshakeAction::RestartRequired
+    } else if request.protocol_version == daemon_protocol {
+        HandshakeAction::Accepted
+    } else {
+        HandshakeAction::ClientOutdated
+    };
     HandshakeResponse {
         protocol_version: daemon_protocol,
         binary_version: daemon_version.to_string(),
-        compatible,
+        compatible: action == HandshakeAction::Accepted,
         pid: daemon_pid,
-        action: if compatible {
-            HandshakeAction::Accepted
-        } else {
-            HandshakeAction::RestartRequired
-        },
+        action,
     }
 }
 
@@ -297,6 +307,29 @@ mod tests {
         let skew_proto = evaluate_handshake(&newer_proto, 1, "0.1.0", 999);
         assert!(!skew_proto.compatible);
         assert_eq!(skew_proto.action, HandshakeAction::RestartRequired);
+    }
+
+    #[test]
+    fn older_client_never_replaces_newer_daemon() {
+        let action = |protocol_version, binary_version: &str| {
+            let request = HandshakeRequest {
+                protocol_version,
+                binary_version: binary_version.to_string(),
+            };
+            let reply = evaluate_handshake(&request, 2, "0.10.0", 999);
+            assert_eq!(reply.compatible, reply.action == HandshakeAction::Accepted);
+            reply.action
+        };
+
+        // Versions compare numerically, not as text.
+        assert_eq!(action(2, "0.9.9"), HandshakeAction::Accepted);
+        assert_eq!(action(2, "0.10.0"), HandshakeAction::Accepted);
+        assert_eq!(action(2, "0.10.1"), HandshakeAction::RestartRequired);
+        assert_eq!(action(2, "1.0.0"), HandshakeAction::RestartRequired);
+
+        assert_eq!(action(1, "0.9.9"), HandshakeAction::ClientOutdated);
+        assert_eq!(action(1, "0.10.0"), HandshakeAction::ClientOutdated);
+        assert_eq!(action(3, "0.10.1"), HandshakeAction::RestartRequired);
     }
 
     #[test]

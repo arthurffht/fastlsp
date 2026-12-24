@@ -1,9 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::daemon::root::is_path_within_root;
 use crate::lsp::encoding::{Position, Range};
+use crate::lsp::uri::uri_to_path;
 
 /// Hard output cap to prevent diagnostic floods from bloating agent context.
 pub const MAX_DIAGNOSTICS_CAP: usize = 20;
@@ -41,7 +44,7 @@ impl DiagnosticSeverity {
 }
 
 /// Normalized diagnostic entry stored in `DiagnosticsStore`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DiagnosticItem {
     pub uri: String,
     pub range: Range,
@@ -82,25 +85,40 @@ impl DiagnosticItem {
 }
 
 /// Deterministic, capped diagnostic report returned by `fastlsp check`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsSummary {
     pub diagnostics: Vec<DiagnosticItem>,
     pub total_count: usize,
     pub truncated_count: usize,
     pub overflow_notice: Option<String>,
+    /// True when the server was still indexing and had not reported on the current
+    /// document yet, so an empty `diagnostics` list does not mean the file is clean.
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct UriDiagnosticsEntry {
-    items: Vec<DiagnosticItem>,
+    push_items: Vec<DiagnosticItem>,
+    pull_items: Vec<DiagnosticItem>,
     pull_result_id: Option<String>,
+    /// Store revision of the latest `publishDiagnostics`; zero when none has arrived.
+    push_revision: u64,
+    /// Document version declared by the latest `publishDiagnostics`, if any.
+    push_version: Option<i64>,
 }
 
 /// Hybrid diagnostics store supporting both push (`publishDiagnostics`) and
 /// LSP 3.17 pull (`textDocument/diagnostic`) reports.
+///
+/// Push and pull results are kept apart because servers may use both channels for
+/// different analyses: `rust-analyzer` answers pulls with native diagnostics while
+/// pushing `cargo check` results, so an empty pull says nothing about pushed items.
 #[derive(Debug, Default)]
 pub struct DiagnosticsStore {
     by_uri: HashMap<String, UriDiagnosticsEntry>,
+    workspace_root: Option<PathBuf>,
+    revision: u64,
 }
 
 impl DiagnosticsStore {
@@ -108,16 +126,29 @@ impl DiagnosticsStore {
         Self::default()
     }
 
-    /// Replaces diagnostics for `uri` from a `textDocument/publishDiagnostics` push notification.
-    pub fn update_push(&mut self, uri: String, items: Vec<DiagnosticItem>) {
-        let entry = self.by_uri.entry(uri).or_default();
-        entry.items = items;
+    /// Creates a store whose workspace-wide queries only report files inside `root`.
+    pub fn with_workspace_root(root: PathBuf) -> Self {
+        Self {
+            workspace_root: Some(root),
+            ..Self::default()
+        }
     }
 
-    /// Updates diagnostics for `uri` from an LSP 3.17 `textDocument/diagnostic` pull response.
+    /// Replaces pushed diagnostics for `uri` from a `textDocument/publishDiagnostics`
+    /// notification, recording its optional document `version`.
+    pub fn update_push(&mut self, uri: String, version: Option<i64>, items: Vec<DiagnosticItem>) {
+        self.revision += 1;
+        let entry = self.by_uri.entry(uri).or_default();
+        entry.push_items = items;
+        entry.push_revision = self.revision;
+        entry.push_version = version;
+    }
+
+    /// Updates pulled diagnostics for `uri` from an LSP 3.17 `textDocument/diagnostic`
+    /// response. Pushed diagnostics are never affected.
     ///
-    /// When `items` is `None` (an `"unchanged"` report), retains existing diagnostics
-    /// while updating `result_id`.
+    /// When `items` is `None` (an `"unchanged"` report), retains the previously pulled
+    /// diagnostics while updating `result_id`.
     pub fn update_pull(
         &mut self,
         uri: String,
@@ -129,7 +160,15 @@ impl DiagnosticsStore {
             entry.pull_result_id = Some(id);
         }
         if let Some(new_items) = items {
-            entry.items = new_items;
+            entry.pull_items = new_items;
+        }
+    }
+
+    /// Forgets pulled diagnostics for `uri` after a failed pull left them outdated.
+    pub fn discard_pull(&mut self, uri: &str) {
+        if let Some(entry) = self.by_uri.get_mut(uri) {
+            entry.pull_items.clear();
+            entry.pull_result_id = None;
         }
     }
 
@@ -140,6 +179,38 @@ impl DiagnosticsStore {
             .and_then(|e| e.pull_result_id.as_deref())
     }
 
+    /// Monotonic counter incremented by every `publishDiagnostics` notification.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns true when the server has pushed diagnostics for `uri` at least once.
+    pub fn has_push(&self, uri: &str) -> bool {
+        self.by_uri.get(uri).is_some_and(|e| e.push_revision > 0)
+    }
+
+    /// Returns true when a push for `uri` arrived after `baseline` and, if the server
+    /// declared a document version, covers at least `version`.
+    pub fn has_fresh_push(&self, uri: &str, baseline: u64, version: i32) -> bool {
+        self.by_uri.get(uri).is_some_and(|e| {
+            e.push_revision > baseline && e.push_version.is_none_or(|v| v >= i64::from(version))
+        })
+    }
+
+    /// Returns true when non-empty pushed diagnostics are stored for `uri`.
+    pub fn has_push_items(&self, uri: &str) -> bool {
+        self.by_uri
+            .get(uri)
+            .is_some_and(|e| !e.push_items.is_empty())
+    }
+
+    /// Returns true when non-empty pulled diagnostics are stored for `uri`.
+    pub fn has_pull_items(&self, uri: &str) -> bool {
+        self.by_uri
+            .get(uri)
+            .is_some_and(|e| !e.pull_items.is_empty())
+    }
+
     /// Removes all stored diagnostics for `uri`.
     pub fn clear_uri(&mut self, uri: &str) {
         self.by_uri.remove(uri);
@@ -147,26 +218,33 @@ impl DiagnosticsStore {
 
     /// Returns prioritized diagnostics capped at `limit` (default `MAX_DIAGNOSTICS_CAP`).
     ///
+    /// `Some(uri)` reports that file only. `None` reports the whole workspace, leaving
+    /// out files outside the workspace root (e.g. standard library sources).
+    ///
     /// Priority order:
-    /// 1. Diagnostics in `edited_uri` first.
-    /// 2. Severity: `Error` > `Warning` > `Information` > `Hint`.
-    /// 3. URI, start line, start character, message (for complete determinism).
-    pub fn query(&self, edited_uri: Option<&str>, limit: usize) -> DiagnosticsSummary {
-        let mut all: Vec<DiagnosticItem> = self
+    /// 1. Severity: `Error` > `Warning` > `Information` > `Hint`.
+    /// 2. URI, range, message, code, source (for complete determinism).
+    pub fn query(&self, target_uri: Option<&str>, limit: usize) -> DiagnosticsSummary {
+        let mut seen = HashSet::new();
+        let mut all: Vec<&DiagnosticItem> = self
             .by_uri
-            .values()
-            .flat_map(|entry| entry.items.iter().cloned())
+            .iter()
+            .filter(|(uri, _)| match target_uri {
+                Some(target) => target == uri.as_str(),
+                None => self.is_workspace_uri(uri),
+            })
+            .flat_map(|(_, entry)| entry.push_items.iter().chain(&entry.pull_items))
+            .filter(|item| seen.insert(*item))
             .collect();
 
         all.sort_by(|a, b| {
-            let a_edited = usize::from(edited_uri != Some(a.uri.as_str()));
-            let b_edited = usize::from(edited_uri != Some(b.uri.as_str()));
-            a_edited
-                .cmp(&b_edited)
-                .then_with(|| a.severity.cmp(&b.severity))
+            a.severity
+                .cmp(&b.severity)
                 .then_with(|| a.uri.cmp(&b.uri))
-                .then_with(|| a.range.start.cmp(&b.range.start))
+                .then_with(|| a.range.cmp(&b.range))
                 .then_with(|| a.message.cmp(&b.message))
+                .then_with(|| a.code.cmp(&b.code))
+                .then_with(|| a.source.cmp(&b.source))
         });
 
         let total_count = all.len();
@@ -181,11 +259,18 @@ impl DiagnosticsStore {
         };
 
         DiagnosticsSummary {
-            diagnostics: all,
+            diagnostics: all.into_iter().cloned().collect(),
             total_count,
             truncated_count,
             overflow_notice,
+            indexing: false,
         }
+    }
+
+    fn is_workspace_uri(&self, uri: &str) -> bool {
+        self.workspace_root
+            .as_deref()
+            .is_none_or(|root| uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, root)))
     }
 }
 
@@ -219,6 +304,14 @@ mod tests {
         }
     }
 
+    fn messages(summary: &DiagnosticsSummary) -> Vec<&str> {
+        summary
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect()
+    }
+
     #[test]
     fn enforces_top_20_cap_and_overflow_notice() {
         let mut store = DiagnosticsStore::new();
@@ -231,7 +324,7 @@ mod tests {
                 &format!("warn {i}"),
             ));
         }
-        store.update_push("file:///a.rs".to_string(), items);
+        store.update_push("file:///a.rs".to_string(), None, items);
 
         let summary = store.query(Some("file:///a.rs"), MAX_DIAGNOSTICS_CAP);
         assert_eq!(summary.total_count, 35);
@@ -241,10 +334,11 @@ mod tests {
     }
 
     #[test]
-    fn prioritizes_edited_file_and_severity() {
+    fn single_file_query_orders_by_severity_and_excludes_other_files() {
         let mut store = DiagnosticsStore::new();
         store.update_push(
             "file:///other.rs".to_string(),
+            None,
             vec![mk_diag(
                 "file:///other.rs",
                 0,
@@ -254,6 +348,7 @@ mod tests {
         );
         store.update_push(
             "file:///edited.rs".to_string(),
+            None,
             vec![
                 mk_diag("file:///edited.rs", 2, DiagnosticSeverity::Hint, "hint"),
                 mk_diag("file:///edited.rs", 1, DiagnosticSeverity::Warning, "warn"),
@@ -268,12 +363,91 @@ mod tests {
         );
 
         let summary = store.query(Some("file:///edited.rs"), MAX_DIAGNOSTICS_CAP);
-        let ordered: Vec<&str> = summary
-            .diagnostics
-            .iter()
-            .map(|d| d.message.as_str())
-            .collect();
-        assert_eq!(ordered, vec!["err", "warn", "info", "hint", "other error"]);
+        assert_eq!(messages(&summary), vec!["err", "warn", "info", "hint"]);
+        assert_eq!(summary.total_count, 4);
+    }
+
+    #[test]
+    fn workspace_query_excludes_files_outside_root() {
+        let (root, inside, outside) = if cfg!(windows) {
+            (
+                r"C:\repo",
+                "file:///C:/repo/src/lib.rs",
+                "file:///C:/rust/macros.rs",
+            )
+        } else {
+            ("/repo", "file:///repo/src/lib.rs", "file:///rust/macros.rs")
+        };
+        let mut store = DiagnosticsStore::with_workspace_root(PathBuf::from(root));
+        for uri in [inside, outside] {
+            let item = mk_diag(uri, 0, DiagnosticSeverity::Hint, uri);
+            store.update_push(uri.to_string(), None, vec![item]);
+        }
+
+        assert_eq!(
+            messages(&store.query(None, MAX_DIAGNOSTICS_CAP)),
+            vec![inside]
+        );
+        // An explicitly requested file is reported wherever it lives.
+        assert_eq!(
+            messages(&store.query(Some(outside), MAX_DIAGNOSTICS_CAP)),
+            vec![outside]
+        );
+    }
+
+    #[test]
+    fn empty_pull_keeps_pushed_items_and_merge_deduplicates() {
+        const URI: &str = "file:///a.rs";
+        let shared = mk_diag(URI, 1, DiagnosticSeverity::Error, "shared");
+        let pushed = mk_diag(URI, 2, DiagnosticSeverity::Error, "borrow of moved value");
+        let pulled = mk_diag(URI, 3, DiagnosticSeverity::Error, "syntax error");
+
+        let mut store = DiagnosticsStore::new();
+        store.update_push(URI.to_string(), None, vec![shared.clone(), pushed]);
+        store.update_pull(URI.to_string(), None, Some(Vec::new()));
+        assert_eq!(
+            messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
+            vec!["shared", "borrow of moved value"]
+        );
+
+        store.update_pull(URI.to_string(), None, Some(vec![shared, pulled]));
+        assert_eq!(
+            messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
+            vec!["shared", "borrow of moved value", "syntax error"]
+        );
+
+        // An empty push clears pushed items only.
+        store.update_push(URI.to_string(), None, Vec::new());
+        assert_eq!(
+            messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
+            vec!["shared", "syntax error"]
+        );
+    }
+
+    #[test]
+    fn push_freshness_honors_revision_and_document_version() {
+        const URI: &str = "file:///a.ts";
+        let mut store = DiagnosticsStore::new();
+        assert!(!store.has_push(URI));
+
+        store.update_push(URI.to_string(), Some(1), Vec::new());
+        assert!(store.has_push(URI));
+        assert!(store.has_fresh_push(URI, 0, 1));
+
+        // After syncing version 2, neither the old push nor a late one for version 1 counts.
+        let baseline = store.revision();
+        assert!(!store.has_fresh_push(URI, baseline, 2));
+        store.update_push(URI.to_string(), Some(1), Vec::new());
+        assert!(!store.has_fresh_push(URI, baseline, 2));
+        // A push for another file does not count either.
+        store.update_push("file:///b.ts".to_string(), Some(2), Vec::new());
+        assert!(!store.has_fresh_push(URI, baseline, 2));
+
+        store.update_push(URI.to_string(), Some(2), Vec::new());
+        assert!(store.has_fresh_push(URI, baseline, 2));
+        // Servers that omit the version are judged by arrival order alone.
+        store.update_push(URI.to_string(), None, Vec::new());
+        assert!(store.has_fresh_push(URI, baseline, 2));
     }
 
     #[test]

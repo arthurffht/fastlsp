@@ -113,7 +113,7 @@ async fn install_release(tag: &str) -> Result<()> {
 
 /// Stops a running daemon and waits briefly for it to release its IPC endpoint.
 async fn stop_daemon_and_wait() {
-    if !stop_daemon_if_running().await {
+    if !matches!(stop_daemon_if_running().await, Ok(true)) {
         return;
     }
     for _ in 0..40 {

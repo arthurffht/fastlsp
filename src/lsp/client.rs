@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,7 +11,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::time::{sleep, timeout};
 
 use crate::daemon::logger::FileLogger;
@@ -44,6 +44,12 @@ pub const LSP_ERR_CONTENT_MODIFIED: i64 = -32801;
 /// Standard LSP JSON-RPC error code: request cancelled by the server.
 pub const LSP_ERR_SERVER_CANCELLED: i64 = -32802;
 
+/// Standard JSON-RPC error code: the request is not valid for this server.
+pub const JSONRPC_ERR_INVALID_REQUEST: i64 = -32600;
+
+/// Standard JSON-RPC error code: the server does not implement the method.
+pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
+
 /// Lifecycle state of an LSP server tracked via `initialize` and `$/progress`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +66,9 @@ pub struct ProgressTracker {
     initialized: bool,
     active_tokens: HashSet<String>,
     last_message: Option<String>,
+    seen_progress: bool,
+    settle_count: u64,
+    settled_at: Option<Instant>,
 }
 
 impl Default for ProgressTracker {
@@ -75,6 +84,9 @@ impl ProgressTracker {
             initialized: false,
             active_tokens: HashSet::new(),
             last_message: None,
+            seen_progress: false,
+            settle_count: 0,
+            settled_at: None,
         }
     }
 
@@ -88,6 +100,21 @@ impl ProgressTracker {
 
     pub fn active_token_count(&self) -> usize {
         self.active_tokens.len()
+    }
+
+    /// Returns true once the server has reported any background work.
+    pub fn seen_progress(&self) -> bool {
+        self.seen_progress
+    }
+
+    /// Number of times all reported background work has finished.
+    pub fn settle_count(&self) -> u64 {
+        self.settle_count
+    }
+
+    /// When all reported background work last finished.
+    pub fn settled_at(&self) -> Option<Instant> {
+        self.settled_at
     }
 
     /// Marks the server as initialized. If no background indexing tokens are active,
@@ -109,17 +136,20 @@ impl ProgressTracker {
 
         match kind {
             "begin" => {
+                self.seen_progress = true;
                 self.active_tokens.insert(token);
                 self.state = ServerReadiness::Indexing;
             }
             "report" => {
-                if !self.active_tokens.contains(&token) {
-                    self.active_tokens.insert(token);
-                }
+                self.seen_progress = true;
+                self.active_tokens.insert(token);
                 self.state = ServerReadiness::Indexing;
             }
             "end" => {
-                self.active_tokens.remove(&token);
+                if self.active_tokens.remove(&token) && self.active_tokens.is_empty() {
+                    self.settle_count += 1;
+                    self.settled_at = Some(Instant::now());
+                }
                 if self.active_tokens.is_empty() && self.initialized {
                     self.state = ServerReadiness::Ready;
                 } else if self.active_tokens.is_empty() {
@@ -333,17 +363,155 @@ pub fn build_default_server_handlers(language: Language) -> HashMap<String, Serv
     map
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+/// How a server wants document changes delivered (`TextDocumentSyncKind`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DocumentChangeSync {
+    #[default]
+    None,
+    Full,
+    Incremental,
+}
+
+/// Document synchronization features announced by the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TextDocumentSync {
+    pub open_close: bool,
+    pub change: DocumentChangeSync,
+    pub save: bool,
+    pub save_include_text: bool,
+}
+
+/// Subset of the `initialize` response capabilities that drives client behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerCapabilities {
+    pub diagnostic_provider: bool,
+    pub text_document_sync: TextDocumentSync,
+}
+
+impl ServerCapabilities {
+    /// Parses the `initialize` result object.
+    pub fn from_initialize_result(result: &Value) -> Self {
+        let caps = &result["capabilities"];
+        Self {
+            diagnostic_provider: is_provided(&caps["diagnosticProvider"]),
+            text_document_sync: parse_text_document_sync(&caps["textDocumentSync"]),
+        }
+    }
+}
+
+fn is_provided(capability: &Value) -> bool {
+    !matches!(capability, Value::Null | Value::Bool(false))
+}
+
+fn parse_text_document_sync(value: &Value) -> TextDocumentSync {
+    let change_kind = |v: &Value| match v.as_u64() {
+        Some(1) => DocumentChangeSync::Full,
+        Some(2) => DocumentChangeSync::Incremental,
+        _ => DocumentChangeSync::None,
+    };
+    if value.is_number() {
+        // The legacy numeric form implies open, close, and save notifications.
+        let change = change_kind(value);
+        let enabled = change != DocumentChangeSync::None;
+        return TextDocumentSync {
+            open_close: enabled,
+            change,
+            save: enabled,
+            save_include_text: false,
+        };
+    }
+    TextDocumentSync {
+        open_close: value["openClose"].as_bool().unwrap_or(false),
+        change: change_kind(&value["change"]),
+        save: is_provided(&value["save"]),
+        save_include_text: value["save"]["includeText"].as_bool().unwrap_or(false),
+    }
+}
+
+/// Connection state shared between the client handle and its background reader task.
+struct Connection {
+    alive: AtomicBool,
+    stdin: AsyncMutex<ChildStdin>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
+    diagnostics: Arc<Mutex<DiagnosticsStore>>,
+    progress: Mutex<ProgressTracker>,
+    /// Bumped on every diagnostics push, progress change, and on process death.
+    activity: watch::Sender<u64>,
+    logger: FileLogger,
+}
+
+impl Connection {
+    /// Marks the server as gone and fails every in-flight request immediately.
+    fn mark_dead(&self, reason: &str) {
+        // Clear the flag before draining: `register` checks it under the same lock, so
+        // no request can slip in after the drain and wait for its full timeout.
+        if self.alive.swap(false, Ordering::SeqCst) {
+            self.logger
+                .info("lsp:client", &format!("connection closed: {reason}"));
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err(FastLspError::ServerExited(reason.to_string())));
+            }
+        }
+        self.signal_activity();
+    }
+
+    fn ensure_alive(&self) -> Result<()> {
+        if self.alive.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(FastLspError::ServerExited(
+                "connection already closed".to_string(),
+            ))
+        }
+    }
+
+    fn register(&self, id: u64) -> Result<oneshot::Receiver<Result<Value>>> {
+        let (tx, rx) = oneshot::channel();
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| FastLspError::Protocol("pending request map poisoned".to_string()))?;
+        self.ensure_alive()?;
+        pending.insert(id, tx);
+        Ok(rx)
+    }
+
+    fn unregister(&self, id: u64) -> Option<oneshot::Sender<Result<Value>>> {
+        self.pending.lock().ok()?.remove(&id)
+    }
+
+    /// Writes one message, treating any pipe failure as the death of the server.
+    async fn write(&self, message: &Value) -> Result<()> {
+        let payload = serde_json::to_vec(message)?;
+        let mut stdin = self.stdin.lock().await;
+        self.ensure_alive()?;
+        match write_lsp_frame(&mut *stdin, &payload).await {
+            Err(FastLspError::Io(err)) => {
+                let reason = format!("write failed: {err}");
+                self.mark_dead(&reason);
+                Err(FastLspError::ServerExited(reason))
+            }
+            other => other,
+        }
+    }
+
+    fn signal_activity(&self) {
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
 
 /// Asynchronous LSP 3.17 JSON-RPC 2.0 client managing a child language server process.
 pub struct LspClient {
     child: AsyncMutex<Child>,
     child_pid: Option<u32>,
-    stdin: Arc<AsyncMutex<ChildStdin>>,
+    connection: Arc<Connection>,
     next_id: AtomicU64,
-    pending: PendingMap,
-    diagnostics: Arc<Mutex<DiagnosticsStore>>,
-    progress: Arc<Mutex<ProgressTracker>>,
+    capabilities: ServerCapabilities,
+    /// Set when the server rejects `textDocument/diagnostic` despite announcing it.
+    pull_diagnostics_unsupported: AtomicBool,
+    initialized_at: Instant,
     retry_policy: RetryPolicy,
     request_timeout: Duration,
     logger: FileLogger,
@@ -354,9 +522,13 @@ impl LspClient {
     /// Spawns a language server binary directly (never via a shell), pre-registers
     /// all server-to-client handlers, starts dedicated stdout/stderr background tasks,
     /// and executes the LSP `initialize` + `initialized` handshake.
+    ///
+    /// Workspace-wide diagnostics are limited to files inside `diagnostics_root`, which
+    /// may enclose `workspace_root` (e.g. the repository containing a package).
     pub async fn spawn_and_initialize(
         server: &ResolvedServer,
         workspace_root: &Path,
+        diagnostics_root: &Path,
         language: Language,
         logger: FileLogger,
     ) -> Result<Self> {
@@ -381,6 +553,16 @@ impl LspClient {
             cmd.process_group(0);
         }
 
+        #[cfg(target_os = "linux")]
+        {
+            let daemon_pid = std::process::id();
+            // SAFETY: the hook only makes async-signal-safe system calls and does not
+            // allocate, as required between `fork` and `exec`.
+            unsafe {
+                cmd.pre_exec(move || crate::ipc::unix::terminate_with_parent(daemon_pid));
+            }
+        }
+
         let mut child = cmd.spawn().map_err(|e| {
             FastLspError::Protocol(format!(
                 "failed to spawn language server '{}': {e}",
@@ -399,13 +581,20 @@ impl LspClient {
             FastLspError::Protocol("failed to capture language server stderr".to_string())
         })?;
 
-        let stdin = Arc::new(AsyncMutex::new(stdin));
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let diagnostics = Arc::new(Mutex::new(DiagnosticsStore::new()));
-        let progress = Arc::new(Mutex::new(ProgressTracker::new()));
+        let connection = Arc::new(Connection {
+            alive: AtomicBool::new(true),
+            stdin: AsyncMutex::new(stdin),
+            pending: Mutex::new(HashMap::new()),
+            diagnostics: Arc::new(Mutex::new(DiagnosticsStore::with_workspace_root(
+                diagnostics_root.to_path_buf(),
+            ))),
+            progress: Mutex::new(ProgressTracker::new()),
+            activity: watch::Sender::new(0),
+            logger: logger.clone(),
+        });
 
         // Pre-register server-to-client request handlers BEFORE sending `initialize`.
-        let server_handlers = Arc::new(build_default_server_handlers(language));
+        let server_handlers = build_default_server_handlers(language);
 
         // Dedicated async stderr drain task -> writes exclusively to FileLogger (never stdout).
         let stderr_logger = logger.clone();
@@ -428,65 +617,54 @@ impl LspClient {
         });
 
         // Dedicated async stdout reader task dispatching responses, server requests, and notifications.
-        let reader_stdin = Arc::clone(&stdin);
-        let reader_pending = Arc::clone(&pending);
-        let reader_diagnostics = Arc::clone(&diagnostics);
-        let reader_progress = Arc::clone(&progress);
-        let reader_handlers = Arc::clone(&server_handlers);
-        let reader_logger = logger.clone();
+        let reader = Arc::clone(&connection);
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_lsp_frame(&mut reader).await {
+            let mut stdout = BufReader::new(stdout);
+            let reason = loop {
+                match read_lsp_frame(&mut stdout).await {
                     Ok(Some(bytes)) => {
                         let Ok(msg) = serde_json::from_slice::<Value>(&bytes) else {
-                            reader_logger.warn("lsp:reader", "failed to decode JSON-RPC frame");
+                            reader
+                                .logger
+                                .warn("lsp:reader", "failed to decode JSON-RPC frame");
                             continue;
                         };
-                        dispatch_incoming_message(
-                            msg,
-                            &reader_stdin,
-                            &reader_pending,
-                            &reader_diagnostics,
-                            &reader_progress,
-                            &reader_handlers,
-                            &reader_logger,
-                        )
-                        .await;
+                        dispatch_incoming_message(msg, &reader, &server_handlers).await;
                     }
-                    Ok(None) => break,
-                    Err(err) => {
-                        reader_logger.warn("lsp:reader", &format!("frame read error: {err}"));
-                        break;
-                    }
+                    Ok(None) => break "server closed its output stream".to_string(),
+                    Err(err) => break format!("read failed: {err}"),
                 }
-            }
-
-            // Fail any remaining waiters cleanly on stream close.
-            if let Ok(mut guard) = reader_pending.lock() {
-                for (_, tx) in guard.drain() {
-                    let _ = tx.send(Err(FastLspError::Protocol(
-                        "language server closed stdout unexpectedly".to_string(),
-                    )));
-                }
-            }
+            };
+            reader.mark_dead(&reason);
         });
 
-        let client = Self {
+        let mut client = Self {
             child: AsyncMutex::new(child),
             child_pid,
-            stdin,
+            connection,
             next_id: AtomicU64::new(1),
-            pending,
-            diagnostics,
-            progress,
+            capabilities: ServerCapabilities::default(),
+            pull_diagnostics_unsupported: AtomicBool::new(false),
+            initialized_at: Instant::now(),
             retry_policy: RetryPolicy::default(),
             request_timeout: Duration::from_secs(20),
             logger,
             language,
         };
 
-        client.initialize(workspace_root).await?;
+        let init_result = client
+            .initialize(workspace_root)
+            .await
+            .map_err(|err| match err {
+                // A server that cannot even start is a hard failure, not a session to retry.
+                FastLspError::ServerExited(reason) => FastLspError::Protocol(format!(
+                    "language server '{}' exited during initialization: {reason}",
+                    server.executable.display()
+                )),
+                other => other,
+            })?;
+        client.capabilities = ServerCapabilities::from_initialize_result(&init_result);
+        client.initialized_at = Instant::now();
         Ok(client)
     }
 
@@ -495,14 +673,55 @@ impl LspClient {
     }
 
     pub fn diagnostics_store(&self) -> Arc<Mutex<DiagnosticsStore>> {
-        Arc::clone(&self.diagnostics)
+        Arc::clone(&self.connection.diagnostics)
     }
 
     pub fn readiness(&self) -> ServerReadiness {
-        self.progress
+        self.progress().state().clone()
+    }
+
+    /// Returns a snapshot of the server's `$/progress` state.
+    pub fn progress(&self) -> ProgressTracker {
+        self.connection
+            .progress
             .lock()
-            .map(|p| p.state().clone())
-            .unwrap_or(ServerReadiness::Cold)
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    /// Capabilities announced in the `initialize` response.
+    pub fn capabilities(&self) -> &ServerCapabilities {
+        &self.capabilities
+    }
+
+    /// When the `initialize` handshake completed.
+    pub fn initialized_at(&self) -> Instant {
+        self.initialized_at
+    }
+
+    /// Subscribes to a signal raised on every diagnostics push, progress change, and
+    /// on process death.
+    pub fn subscribe_activity(&self) -> watch::Receiver<u64> {
+        self.connection.activity.subscribe()
+    }
+
+    /// Returns false once the server process exited or its connection broke.
+    pub fn is_alive(&self) -> bool {
+        // The process may have exited before the reader task observes end of stream.
+        let exited = self
+            .child
+            .try_lock()
+            .is_ok_and(|mut child| matches!(child.try_wait(), Ok(Some(_))));
+        if exited {
+            self.connection.mark_dead("process exited");
+        }
+        self.connection.alive.load(Ordering::SeqCst)
+    }
+
+    /// Returns true when `textDocument/diagnostic` was announced and has not been rejected.
+    pub fn supports_pull_diagnostics(&self) -> bool {
+        self.capabilities.diagnostic_provider
+            && !self.pull_diagnostics_unsupported.load(Ordering::Relaxed)
     }
 
     async fn initialize(&self, workspace_root: &Path) -> Result<Value> {
@@ -563,7 +782,7 @@ impl LspClient {
         let init_result = self.send_request_once("initialize", params).await?;
         self.notify("initialized", json!({})).await?;
 
-        if let Ok(mut tracker) = self.progress.lock() {
+        if let Ok(mut tracker) = self.connection.progress.lock() {
             tracker.on_initialized();
         }
         self.logger
@@ -599,30 +818,16 @@ impl LspClient {
 
     async fn send_request_once(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self
-                .pending
-                .lock()
-                .map_err(|_| FastLspError::Protocol("pending request map poisoned".to_string()))?;
-            guard.insert(id, tx);
-        }
-
-        let payload = serde_json::to_vec(&json!({
+        let rx = self.connection.register(id)?;
+        let message = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params
-        }))?;
-
-        {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(err) = write_lsp_frame(&mut *stdin, &payload).await {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&id);
-                }
-                return Err(err);
-            }
+        });
+        if let Err(err) = self.connection.write(&message).await {
+            self.connection.unregister(id);
+            return Err(err);
         }
 
         match timeout(self.request_timeout, rx).await {
@@ -631,9 +836,7 @@ impl LspClient {
                 "response channel dropped for '{method}'"
             ))),
             Err(_) => {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&id);
-                }
+                self.connection.unregister(id);
                 Err(FastLspError::Timeout(format!(
                     "LSP request '{method}' timed out after {}s",
                     self.request_timeout.as_secs()
@@ -644,13 +847,13 @@ impl LspClient {
 
     /// Sends a JSON-RPC notification (no response expected).
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let payload = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params
-        }))?;
-        let mut stdin = self.stdin.lock().await;
-        write_lsp_frame(&mut *stdin, &payload).await
+        self.connection
+            .write(&json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params
+            }))
+            .await
     }
 
     pub async fn did_open(
@@ -690,6 +893,28 @@ impl LspClient {
         .await
     }
 
+    /// Reports that the document on disk matches its synced content, for servers that ask
+    /// for save notifications. Some only run their full analysis at this point.
+    pub async fn did_save(&self, uri: &str, text: &str) -> Result<()> {
+        let sync = self.capabilities.text_document_sync;
+        if !sync.save {
+            return Ok(());
+        }
+        let mut params = json!({ "textDocument": { "uri": uri } });
+        if sync.save_include_text {
+            params["text"] = Value::from(text);
+        }
+        self.notify("textDocument/didSave", params).await
+    }
+
+    pub async fn did_close(&self, uri: &str) -> Result<()> {
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+        .await
+    }
+
     pub async fn did_change_watched_files(
         &self,
         changes: &[(String, FileChangeType)],
@@ -713,10 +938,13 @@ impl LspClient {
         .await
     }
 
-    /// Attempts an LSP 3.17 pull diagnostic request (`textDocument/diagnostic`) and
-    /// merges any returned items into the hybrid `DiagnosticsStore`.
+    /// Sends an LSP 3.17 pull diagnostic request (`textDocument/diagnostic`) and records
+    /// the returned items in the hybrid `DiagnosticsStore`.
+    ///
+    /// A server that rejects the method is remembered, see `supports_pull_diagnostics`.
     pub async fn pull_diagnostics(&self, uri: &str) -> Result<()> {
         let prev_id = self
+            .connection
             .diagnostics
             .lock()
             .ok()
@@ -731,7 +959,19 @@ impl LspClient {
             }
         }
 
-        let resp = self.request("textDocument/diagnostic", params).await?;
+        let resp = match self.request("textDocument/diagnostic", params).await {
+            Err(FastLspError::LspRpc { code, message })
+                if matches!(
+                    code,
+                    JSONRPC_ERR_METHOD_NOT_FOUND | JSONRPC_ERR_INVALID_REQUEST
+                ) =>
+            {
+                self.pull_diagnostics_unsupported
+                    .store(true, Ordering::Relaxed);
+                return Err(FastLspError::LspRpc { code, message });
+            }
+            other => other?,
+        };
         let canonical = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
         let kind = resp.get("kind").and_then(Value::as_str).unwrap_or("full");
         let result_id = resp
@@ -740,7 +980,7 @@ impl LspClient {
             .map(ToString::to_string);
 
         if kind == "unchanged" {
-            if let Ok(mut store) = self.diagnostics.lock() {
+            if let Ok(mut store) = self.connection.diagnostics.lock() {
                 store.update_pull(canonical, result_id, None);
             }
             return Ok(());
@@ -756,7 +996,7 @@ impl LspClient {
             })
             .unwrap_or_default();
 
-        if let Ok(mut store) = self.diagnostics.lock() {
+        if let Ok(mut store) = self.connection.diagnostics.lock() {
             store.update_pull(canonical, result_id, Some(items));
         }
         Ok(())
@@ -809,12 +1049,14 @@ impl LspClient {
     /// Gracefully shuts down the child language server (`shutdown` + `exit`), falling
     /// back to forced process-tree / process-group termination if it does not exit promptly.
     pub async fn shutdown(&self) {
-        let _ = timeout(
-            LSP_SHUTDOWN_REQUEST_TIMEOUT,
-            self.send_request_once("shutdown", Value::Null),
-        )
-        .await;
-        let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, self.notify("exit", Value::Null)).await;
+        if self.is_alive() {
+            let _ = timeout(
+                LSP_SHUTDOWN_REQUEST_TIMEOUT,
+                self.send_request_once("shutdown", Value::Null),
+            )
+            .await;
+            let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, self.notify("exit", Value::Null)).await;
+        }
 
         let mut child = self.child.lock().await;
         terminate_child_with_bounds(&mut child, self.child_pid).await;
@@ -858,12 +1100,8 @@ pub async fn terminate_child_with_bounds(child: &mut Child, pid: Option<u32>) {
 
 async fn dispatch_incoming_message(
     msg: Value,
-    stdin: &Arc<AsyncMutex<ChildStdin>>,
-    pending: &PendingMap,
-    diagnostics: &Arc<Mutex<DiagnosticsStore>>,
-    progress: &Arc<Mutex<ProgressTracker>>,
+    connection: &Connection,
     server_handlers: &HashMap<String, ServerRequestHandler>,
-    logger: &FileLogger,
 ) {
     let has_method = msg.get("method").and_then(Value::as_str);
     let has_id = msg.get("id");
@@ -875,7 +1113,7 @@ async fn dispatch_incoming_message(
             let result = if let Some(handler) = server_handlers.get(method) {
                 handler(&params)
             } else {
-                logger.info(
+                connection.logger.info(
                     "lsp:server_req",
                     &format!("returning null for unhandled server request '{method}'"),
                 );
@@ -887,18 +1125,14 @@ async fn dispatch_incoming_message(
                 "id": id,
                 "result": result
             });
-            if let Ok(bytes) = serde_json::to_vec(&response) {
-                let mut writer = stdin.lock().await;
-                let _ = write_lsp_frame(&mut *writer, &bytes).await;
-            }
+            let _ = connection.write(&response).await;
         }
         // Response to one of our outgoing requests.
         (None, Some(id_val)) => {
             let Some(id) = id_val.as_u64() else {
                 return;
             };
-            let sender = pending.lock().ok().and_then(|mut m| m.remove(&id));
-            if let Some(tx) = sender {
+            if let Some(tx) = connection.unregister(id) {
                 if let Some(err_obj) = msg.get("error") {
                     let code = err_obj
                         .get("code")
@@ -919,25 +1153,20 @@ async fn dispatch_incoming_message(
         // Server-to-client notification (`publishDiagnostics`, `$/progress`, etc.).
         (Some(method), None) => {
             let params = msg.get("params").unwrap_or(&Value::Null);
-            handle_notification(method, params, diagnostics, progress, logger);
+            handle_notification(method, params, connection);
         }
         (None, None) => {}
     }
 }
 
-fn handle_notification(
-    method: &str,
-    params: &Value,
-    diagnostics: &Arc<Mutex<DiagnosticsStore>>,
-    progress: &Arc<Mutex<ProgressTracker>>,
-    logger: &FileLogger,
-) {
+fn handle_notification(method: &str, params: &Value, connection: &Connection) {
     match method {
         "textDocument/publishDiagnostics" => {
             let Some(raw_uri) = params.get("uri").and_then(Value::as_str) else {
                 return;
             };
             let canonical_uri = normalize_uri(raw_uri).unwrap_or_else(|_| raw_uri.to_string());
+            let version = params.get("version").and_then(Value::as_i64);
             let items = params
                 .get("diagnostics")
                 .and_then(Value::as_array)
@@ -948,9 +1177,10 @@ fn handle_notification(
                 })
                 .unwrap_or_default();
 
-            if let Ok(mut store) = diagnostics.lock() {
-                store.update_push(canonical_uri, items);
+            if let Ok(mut store) = connection.diagnostics.lock() {
+                store.update_push(canonical_uri, version, items);
             }
+            connection.signal_activity();
         }
         "$/progress" => {
             let token = match params.get("token") {
@@ -966,13 +1196,14 @@ fn handle_notification(
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
 
-            if let Ok(mut tracker) = progress.lock() {
+            if let Ok(mut tracker) = connection.progress.lock() {
                 tracker.on_progress(token, kind, msg);
             }
+            connection.signal_activity();
         }
         "window/logMessage" | "window/showMessage" => {
             if let Some(m) = params.get("message").and_then(Value::as_str) {
-                logger.info("lsp:notify", m);
+                connection.logger.info("lsp:notify", m);
             }
         }
         _ => {}
@@ -1040,6 +1271,59 @@ mod tests {
         tracker.on_progress("tok2".to_string(), "end", None);
         assert_eq!(tracker.state(), &ServerReadiness::Ready);
         assert_eq!(tracker.active_token_count(), 0);
+
+        // Only the end of the last active token counts as settling.
+        assert_eq!(tracker.settle_count(), 1);
+        assert!(tracker.settled_at().is_some());
+        tracker.on_progress("unknown".to_string(), "end", None);
+        assert_eq!(tracker.settle_count(), 1);
+    }
+
+    #[test]
+    fn server_capabilities_parse_all_announced_forms() {
+        let parse = |caps: Value| {
+            ServerCapabilities::from_initialize_result(&json!({ "capabilities": caps }))
+        };
+
+        for absent in [
+            json!({}),
+            json!({ "diagnosticProvider": null, "textDocumentSync": null }),
+            json!({ "diagnosticProvider": false, "textDocumentSync": 0 }),
+        ] {
+            assert_eq!(parse(absent), ServerCapabilities::default());
+        }
+
+        let legacy = parse(json!({ "diagnosticProvider": {}, "textDocumentSync": 1 }));
+        assert!(legacy.diagnostic_provider);
+        assert_eq!(
+            legacy.text_document_sync,
+            TextDocumentSync {
+                open_close: true,
+                change: DocumentChangeSync::Full,
+                save: true,
+                save_include_text: false,
+            }
+        );
+
+        let detailed = parse(json!({
+            "textDocumentSync": {
+                "openClose": true,
+                "change": 2,
+                "save": { "includeText": true }
+            }
+        }));
+        assert!(!detailed.diagnostic_provider);
+        assert_eq!(
+            detailed.text_document_sync,
+            TextDocumentSync {
+                open_close: true,
+                change: DocumentChangeSync::Incremental,
+                save: true,
+                save_include_text: true,
+            }
+        );
+        let no_save = parse(json!({ "textDocumentSync": { "change": 1, "save": false } }));
+        assert!(!no_save.text_document_sync.save);
     }
 
     #[test]

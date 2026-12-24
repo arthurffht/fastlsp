@@ -60,6 +60,11 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 
+# Runs its own `main`: the test binary doubles as the fake language server it tests against.
+[[test]]
+name = "phase1_diagnostics_lifecycle"
+harness = false
+
 [profile.release]
 opt-level = "z"
 lto = true

@@ -61,7 +61,7 @@ fastlsp install --client claude --uninstall --with-rules
 fastlsp hook --file src/lib.rs
 ```
 
-The hook prints a compact `[fastlsp]` block when the file has errors. It prints nothing and exits with code 0 when the file has no errors, is not a supported source file, or has no language server installed.
+The hook prints a compact `[fastlsp]` block when the file has errors. It prints nothing and exits with code 0 when the file has no errors, is not a supported source file, or has no language server installed. It also stays silent while the server is still indexing, and records that in the log. `fastlsp check <file>` reports it explicitly.
 
 ## Language servers
 
@@ -72,7 +72,7 @@ The hook prints a compact `[fastlsp]` block when the file has errors. It prints 
 | Rust | `rust-analyzer` | `Cargo.toml` |
 | Go | `gopls` | `go.mod` |
 
-fastlsp looks in the project's `.venv` or `venv` (Python) and `node_modules/.bin` (TypeScript, JavaScript) first, then on `PATH`. Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. A server is restarted when the git branch changes.
+fastlsp looks in the project's `.venv` or `venv` (Python) and `node_modules/.bin` (TypeScript, JavaScript) first, then on `PATH`. Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. A server is restarted when the git branch changes or its process exits.
 
 ### Global configuration
 
@@ -108,6 +108,10 @@ The daemon starts on the first call. You can also control it directly:
 fastlsp daemon --status
 fastlsp stop             # or: fastlsp daemon --stop
 ```
+
+`fastlsp check` waits for the server to report on the current content of the file: up to 2 seconds after an edit, and up to 5 seconds for the first report while the server is starting or indexing. If the server is still indexing after that, `check` prints `Server is still indexing; diagnostics not ready yet.` and sets `"indexing": true` in its `--json` output. For a directory, `check` reports only files inside the workspace.
+
+On Linux and macOS, the daemon runs in its own session and shuts down cleanly on `SIGTERM`, `SIGINT` and `SIGHUP`.
 
 These limits are built in:
 

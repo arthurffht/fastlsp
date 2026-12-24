@@ -297,7 +297,7 @@ pub async fn run() -> Result<()> {
 }
 
 async fn handle_stop(json: bool) -> Result<()> {
-    let stopped = stop_daemon_if_running().await;
+    let stopped = stop_daemon_if_running().await?;
     if json {
         let report = if stopped {
             json!({ "stopped": true })

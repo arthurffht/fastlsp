@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
 use crate::lsp::uri::path_to_uri;
 use crate::stats::{detect_client, record_for_client};
-use crate::tools::check::execute_check;
+use crate::tools::check::{execute_check, INDEXING_MESSAGE};
 use crate::tools::{format_path_display, ToolBackend};
 
 /// Executes the post-edit hook `fastlsp hook --file <path>`.
@@ -19,6 +19,8 @@ use crate::tools::{format_path_display, ToolBackend};
 /// - Outputs **0 bytes** to stdout and stderr and exits with code `0` when the
 ///   file has zero errors (or is an unsupported non-code file / unavailable server).
 /// - Outputs a compact `[fastlsp]` error block to stdout only when real errors exist.
+/// - Stays silent but logs a warning when the server was still indexing, because then the
+///   absence of errors is not a verdict on the file.
 pub async fn execute_hook(file: &Path) -> Result<()> {
     let logger = FileLogger::new(default_log_dir());
 
@@ -47,6 +49,10 @@ pub async fn execute_hook(file: &Path) -> Result<()> {
             return Ok(());
         }
     };
+
+    if summary.indexing {
+        logger.warn("hook", &format!("{}: {INDEXING_MESSAGE}", file.display()));
+    }
 
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let target_uri = path_to_uri(&canonical).ok();
@@ -136,6 +142,7 @@ mod tests {
             total_count: 1,
             truncated_count: 0,
             overflow_notice: None,
+            indexing: false,
         };
 
         let out = format_hook_error_block(
@@ -170,6 +177,7 @@ mod tests {
             total_count: 1,
             truncated_count: 0,
             overflow_notice: None,
+            indexing: false,
         };
 
         let out = format_hook_error_block(
