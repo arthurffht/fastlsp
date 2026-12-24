@@ -80,19 +80,21 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
     if let Some(repo) = &detected {
         // 1. Measure cold CLI compiler / type-checker if installed.
         if let Some((display_cmd, exe, args)) = detect_cold_checker(repo.language, &repo.root) {
-            cold_cli_command = Some(display_cmd);
             cold_cli_available = true;
-            let start = Instant::now();
-            let status = Command::new(&exe)
-                .args(&args)
+            let mut checker = Command::new(exe);
+            checker
+                .args(args)
                 .current_dir(&repo.root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if status.is_ok() {
-                cold_cli_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-            }
+                .stderr(Stdio::null());
+            cold_cli_ms = measure_checker(
+                &mut checker,
+                &repo.root,
+                &display_cmd,
+                &crate::stats::default_stats_path(),
+            )?;
+            cold_cli_command = Some(display_cmd);
         } else {
             cold_cli_command = Some(default_cold_checker_label(repo.language).to_string());
         }
@@ -392,8 +394,13 @@ fn detect_cold_checker(
     workspace_root: &Path,
 ) -> Option<(String, PathBuf, Vec<&'static str>)> {
     match lang {
-        Language::Rust => resolve_in_path("cargo")
-            .map(|exe| ("cargo check".to_string(), exe, vec!["check", "--quiet"])),
+        Language::Rust => resolve_in_path("cargo").map(|exe| {
+            (
+                "cargo check --quiet".to_string(),
+                exe,
+                vec!["check", "--quiet"],
+            )
+        }),
         Language::TypeScript | Language::JavaScript => {
             let nm_bin = workspace_root.join("node_modules").join(".bin");
             let exe = find_executable_in_dir(&nm_bin, "tsc").or_else(|| resolve_in_path("tsc"))?;
@@ -427,6 +434,50 @@ fn load_repo_config_best_effort(
     let path = root.join("fastlsp.toml");
     let raw = fs::read_to_string(path).ok()?;
     parse_repo_config(&raw, global).ok()
+}
+
+fn measure_checker(
+    checker: &mut Command,
+    root: &Path,
+    label: &str,
+    path: &Path,
+) -> Result<Option<f64>> {
+    // Each sample starts a fresh CLI process. Keep the workspace's compiler cache intact.
+    let mut samples = [0.0; 3];
+    for ms in &mut samples {
+        let start = Instant::now();
+        if !checker.status().is_ok_and(|s| s.success()) {
+            return Ok(None);
+        }
+        *ms = start.elapsed().as_secs_f64() * 1000.0;
+    }
+    let median = median_f64(&mut samples);
+    if let Some(ms) = median {
+        crate::stats::record_baseline(path, root, label.into(), ms.round() as u64)?;
+    }
+    Ok(median)
+}
+
+#[test]
+fn bench_persists_cli_median() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger");
+    let mut cmd = Command::new("cargo");
+    cmd.arg("--version").stdout(Stdio::null());
+    let ms = measure_checker(&mut cmd, dir.path(), "cargo --version", &path)
+        .unwrap()
+        .unwrap();
+    let mut ledger = crate::stats::load_ledger_from(&path).unwrap();
+    let (root, b) = ledger.workspace_baselines.first_key_value().unwrap();
+    assert_eq!(b.baseline_ms, ms.round() as u64);
+    assert_eq!(b.command, "cargo --version");
+    let mut call = crate::stats::build_call_record("check", None, std::time::Duration::ZERO, 1);
+    call.workspace = root.clone();
+    ledger.record(call.clone());
+    call.duration_ms = u64::MAX;
+    ledger.record(call);
+    assert_eq!(ledger.recent_calls[1].saved_ms, Some(0));
+    assert_eq!(ledger.total_saved_ms, ms.round() as u64);
 }
 
 fn median_f64(values: &mut [f64]) -> Option<f64> {

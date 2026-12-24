@@ -541,7 +541,7 @@
       <article class="kpi-card accent">
         <div class="kpi-label">Time Saved</div>
         <div id="kpi-time" class="kpi-value">0 ms</div>
-        <div id="kpi-time-sub" class="kpi-sub">vs cold compiler &amp; grep baselines</div>
+        <div id="kpi-time-sub" class="kpi-sub">vs measured CLI checks</div>
       </article>
       <article class="kpi-card accent">
         <div class="kpi-label">Tokens Saved</div>
@@ -720,9 +720,9 @@
 
       function renderStats(data) {
         latestStats = data;
-        document.getElementById("kpi-time").textContent = formatDurationMs(data.total_time_saved_ms);
+        document.getElementById("kpi-time").textContent = data.has_measured_baseline ? formatDurationMs(data.total_saved_ms) : "Not measured";
         document.getElementById("kpi-time-sub").textContent =
-          formatDurationMs(data.total_duration_ms) + " actual vs " + formatDurationMs(data.total_baseline_ms) + " baseline";
+          data.has_measured_baseline ? "vs measured CLI checks" : "Run fastlsp bench";
 
         document.getElementById("kpi-tokens").textContent = formatInt(data.total_tokens_saved);
         document.getElementById("kpi-tokens-sub").textContent =
@@ -766,7 +766,7 @@
         }
 
         const rows = recent.map(function (r) {
-          const savedMs = Math.max(0, (r.baseline_ms || 0) - (r.duration_ms || 0));
+          const savedMs = r.saved_ms;
           return (
             "<tr>" +
               "<td>" + escapeHtml(formatClock(r.timestamp_unix_ms)) + "</td>" +
@@ -774,7 +774,7 @@
               "<td>" + escapeHtml(r.language) + "</td>" +
               '<td title="' + escapeHtml(r.workspace) + '">' + escapeHtml(shortWorkspace(r.workspace)) + "</td>" +
               '<td class="num">' + formatInt(r.duration_ms) + " ms</td>" +
-              '<td class="num">' + escapeHtml(formatDurationMs(savedMs)) + "</td>" +
+              '<td class="num">' + (savedMs == null ? "—" : escapeHtml(formatDurationMs(savedMs))) + "</td>" +
               '<td class="num">' + escapeHtml(formatBytes(r.output_bytes)) + "</td>" +
               '<td class="num">' + formatInt(r.tokens_saved) + "</td>" +
             "</tr>"
@@ -856,7 +856,7 @@
       function buildShareableCard() {
         const s = latestStats || {
           total_calls: 0,
-          total_time_saved_ms: 0,
+          total_saved_ms: 0,
           total_tokens_saved: 0,
           token_reduction_pct: 0,
           median_latency_ms: 0
@@ -867,7 +867,7 @@
         return [
           "fastlsp local stats (100% offline, zero telemetry)",
           "- Semantic calls: " + formatInt(s.total_calls),
-          "- Time saved: " + formatDurationMs(s.total_time_saved_ms),
+          "- Time saved: " + (s.has_measured_baseline ? formatDurationMs(s.total_saved_ms) : "not measured"),
           "- Tokens saved: " + formatInt(s.total_tokens_saved) + " (" + pctStr + "% smaller responses)",
           "- Median latency: " + medianStr + " ms",
           "https://github.com/arthurffht/fastlsp"

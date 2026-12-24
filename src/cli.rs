@@ -236,6 +236,16 @@ struct DoctorReport {
 
 /// Executes the parsed CLI subcommand.
 pub async fn run() -> Result<()> {
+    #[cfg(windows)]
+    let cli = {
+        use std::io::IsTerminal;
+        if std::env::args_os().len() == 1 && std::io::stdin().is_terminal() {
+            Cli::parse_from(["fastlsp", "ui"])
+        } else {
+            Cli::parse()
+        }
+    };
+    #[cfg(not(windows))]
     let cli = Cli::parse();
 
     match cli.command {
@@ -402,7 +412,6 @@ async fn handle_check(args: CheckArgs) -> Result<()> {
         .map(|t| t.file);
     let started = Instant::now();
     let summary = execute_check(&backend, args.path.as_deref()).await?;
-    let elapsed = started.elapsed();
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
     } else {
@@ -412,8 +421,8 @@ async fn handle_check(args: CheckArgs) -> Result<()> {
     record_tool_invocation(
         "check",
         target_file.as_deref(),
-        elapsed,
-        output.len() as u64,
+        started.elapsed(),
+        output.len() as u64 + 1,
     );
     println!("{output}");
     Ok(())
@@ -423,13 +432,17 @@ async fn handle_impact(args: SymbolQueryArgs) -> Result<()> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let summary = execute_impact(&backend, &args.file, &args.symbol, args.line).await?;
-    let elapsed = started.elapsed();
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
     } else {
         format_impact_text(&summary)
     };
-    record_tool_invocation("impact", Some(&args.file), elapsed, output.len() as u64);
+    record_tool_invocation(
+        "impact",
+        Some(&args.file),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
     println!("{output}");
     Ok(())
 }
@@ -438,13 +451,17 @@ async fn handle_context(args: SymbolQueryArgs) -> Result<()> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let summary = execute_context(&backend, &args.file, &args.symbol, args.line).await?;
-    let elapsed = started.elapsed();
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
     } else {
         format_context_text(&summary)
     };
-    record_tool_invocation("context", Some(&args.file), elapsed, output.len() as u64);
+    record_tool_invocation(
+        "context",
+        Some(&args.file),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
     println!("{output}");
     Ok(())
 }
@@ -453,13 +470,17 @@ async fn handle_outline(args: OutlineArgs) -> Result<()> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let summary = execute_outline(&backend, &args.file).await?;
-    let elapsed = started.elapsed();
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
     } else {
         format_outline_text(&summary)
     };
-    record_tool_invocation("outline", Some(&args.file), elapsed, output.len() as u64);
+    record_tool_invocation(
+        "outline",
+        Some(&args.file),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
     println!("{output}");
     Ok(())
 }

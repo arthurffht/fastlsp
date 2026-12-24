@@ -494,7 +494,16 @@ mod tests {
         assert!(stats_resp.starts_with("HTTP/1.1 200 OK\r\n"));
         let stats_body = stats_resp.split("\r\n\r\n").nth(1).unwrap();
         let parsed: Value = serde_json::from_str(stats_body).unwrap();
-        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["version"], crate::stats::STATS_LEDGER_VERSION);
+        for key in [
+            "by_client",
+            "by_workspace",
+            "workspace_baselines",
+            "has_measured_baseline",
+            "total_saved_ms",
+        ] {
+            assert!(parsed.get(key).is_some());
+        }
         assert!(parsed.get("median_latency_ms").is_some());
 
         let missing = raw_http_request(

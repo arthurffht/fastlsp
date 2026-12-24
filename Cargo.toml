@@ -2,6 +2,7 @@
 name = "fastlsp"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 license = "MIT"
 authors = ["Arthur S. Santos"]
 repository = "https://github.com/arthurffht/fastlsp"
@@ -41,6 +42,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
@@ -48,6 +50,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+object = { version = "0.36.7", default-features = false, features = ["write_std", "coff"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

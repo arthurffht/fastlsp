@@ -641,7 +641,7 @@ fn stats_cli_json_table_and_reset_with_isolated_path() {
         String::from_utf8_lossy(&empty_out.stderr)
     );
     let empty_json: Value = serde_json::from_slice(&empty_out.stdout).expect("valid stats JSON");
-    assert_eq!(empty_json["version"], 1);
+    assert_eq!(empty_json["version"], 2);
     assert_eq!(empty_json["total_calls"], 0);
     assert_eq!(empty_json["avg_latency_ms"], 0.0);
     assert_eq!(empty_json["median_latency_ms"], 0.0);
@@ -653,9 +653,10 @@ fn stats_cli_json_table_and_reset_with_isolated_path() {
         workspace: "/repo/demo".to_string(),
         language: "rust".to_string(),
         duration_ms: 12,
-        baseline_ms: 150,
+        saved_ms: None,
+        client: "CLI".into(),
         output_bytes: 240,
-        baseline_bytes: 4_240,
+        raw_bytes: Some(4_240),
         tokens_saved: 1_000,
     };
     let rec2 = fastlsp::stats::CallRecord {
@@ -664,10 +665,11 @@ fn stats_cli_json_table_and_reset_with_isolated_path() {
         workspace: "/repo/demo".to_string(),
         language: "rust".to_string(),
         duration_ms: 28,
-        baseline_ms: 4_000,
+        saved_ms: None,
+        client: "CLI".into(),
         output_bytes: 16,
-        baseline_bytes: 1_024,
-        tokens_saved: 252,
+        raw_bytes: None,
+        tokens_saved: 0,
     };
     fastlsp::stats::append_record_to(&stats_path, rec1).expect("append rec1");
     fastlsp::stats::append_record_to(&stats_path, rec2).expect("append rec2");
@@ -680,7 +682,11 @@ fn stats_cli_json_table_and_reset_with_isolated_path() {
     assert!(pop_json_out.status.success());
     let pop_json: Value = serde_json::from_slice(&pop_json_out.stdout).expect("valid JSON");
     assert_eq!(pop_json["total_calls"], 2);
-    assert_eq!(pop_json["total_tokens_saved"], 1_252);
+    assert_eq!(pop_json["total_tokens_saved"], 1_000);
+    assert_eq!(pop_json["by_client"]["CLI"]["calls"], 2);
+    assert_eq!(pop_json["by_workspace"]["/repo/demo"]["calls"], 2);
+    assert_eq!(pop_json["has_measured_baseline"], false);
+    assert!(pop_json["recent_calls"][0]["saved_ms"].is_null());
     assert_eq!(pop_json["avg_latency_ms"], 20.0);
     assert_eq!(pop_json["median_latency_ms"], 20.0);
     assert_eq!(pop_json["by_tool"]["outline"]["calls"], 1);
@@ -725,13 +731,14 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
         &stats_path,
         fastlsp::stats::CallRecord {
             timestamp_unix_ms: 1_700_000_010_000,
-            tool: "impact".to_string(),
+            tool: "context".to_string(),
             workspace: "/repo/demo".to_string(),
             language: "typescript".to_string(),
             duration_ms: 18,
-            baseline_ms: 1_200,
+            saved_ms: None,
+            client: "CLI".into(),
             output_bytes: 320,
-            baseline_bytes: 2_048,
+            raw_bytes: Some(2_048),
             tokens_saved: 432,
         },
     )

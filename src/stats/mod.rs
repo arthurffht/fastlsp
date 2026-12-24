@@ -1,3 +1,5 @@
+mod client;
+pub use client::detect_client;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -13,7 +15,7 @@ use crate::error::Result;
 use crate::lsp::uri::strip_windows_verbatim_prefix;
 
 /// Schema version for persisted `stats.json` files.
-pub const STATS_LEDGER_VERSION: u32 = 1;
+pub const STATS_LEDGER_VERSION: u32 = 2;
 
 /// Maximum number of recent tool invocations kept in the rolling ring buffer.
 pub const MAX_RECENT_CALLS: usize = 50;
@@ -36,13 +38,13 @@ pub struct ToolStats {
     pub tokens_saved: u64,
 }
 
-/// Aggregated statistics for a single programming language.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LanguageStats {
-    pub calls: u64,
-    pub duration_ms: u64,
-    pub time_saved_ms: u64,
-    pub tokens_saved: u64,
+pub type LanguageStats = ToolStats;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceBaseline {
+    pub baseline_ms: u64,
+    pub command: String,
+    pub timestamp_unix_ms: u64,
 }
 
 /// Individual recorded semantic tool invocation stored in the recent-calls ring buffer.
@@ -53,9 +55,13 @@ pub struct CallRecord {
     pub workspace: String,
     pub language: String,
     pub duration_ms: u64,
-    pub baseline_ms: u64,
+    #[serde(default)]
+    pub saved_ms: Option<u64>,
+    #[serde(default)]
+    pub client: String,
     pub output_bytes: u64,
-    pub baseline_bytes: u64,
+    #[serde(default)]
+    pub raw_bytes: Option<u64>,
     pub tokens_saved: u64,
 }
 
@@ -68,7 +74,18 @@ pub struct StatsLedger {
     pub total_calls: u64,
     pub total_duration_ms: u64,
     pub total_baseline_ms: u64,
-    pub total_time_saved_ms: u64,
+    #[serde(default)]
+    pub total_saved_ms: u64,
+    #[serde(default)]
+    pub has_measured_baseline: bool,
+    #[serde(default)]
+    pub workspace_baselines: BTreeMap<String, WorkspaceBaseline>,
+    #[serde(default)]
+    pub by_client: BTreeMap<String, ToolStats>,
+    #[serde(default)]
+    pub by_workspace: BTreeMap<String, ToolStats>,
+    #[serde(default)]
+    pub comparable_output_bytes: u64,
     pub total_output_bytes: u64,
     pub total_baseline_bytes: u64,
     pub total_tokens_saved: u64,
@@ -87,7 +104,12 @@ impl StatsLedger {
             total_calls: 0,
             total_duration_ms: 0,
             total_baseline_ms: 0,
-            total_time_saved_ms: 0,
+            total_saved_ms: 0,
+            has_measured_baseline: false,
+            workspace_baselines: BTreeMap::new(),
+            by_client: BTreeMap::new(),
+            by_workspace: BTreeMap::new(),
+            comparable_output_bytes: 0,
             total_output_bytes: 0,
             total_baseline_bytes: 0,
             total_tokens_saved: 0,
@@ -98,10 +120,20 @@ impl StatsLedger {
     }
 
     /// Appends a measured call record into cumulative totals, breakdowns, and the 50-entry ring buffer.
-    pub fn record(&mut self, record: CallRecord) {
-        let time_saved_ms = record.baseline_ms.saturating_sub(record.duration_ms);
+    pub fn record(&mut self, mut record: CallRecord) {
+        let baseline = self
+            .workspace_baselines
+            .get(&record.workspace)
+            .map(|b| b.baseline_ms);
+        record.saved_ms = baseline.map(|ms| ms.saturating_sub(record.duration_ms));
+        let time_saved_ms = record.saved_ms.unwrap_or_default();
+        record.tokens_saved = tokens_saved(record.raw_bytes, record.output_bytes);
         let tokens_saved = record.tokens_saved;
-
+        if record.raw_bytes.is_some() {
+            self.comparable_output_bytes = self
+                .comparable_output_bytes
+                .saturating_add(record.output_bytes);
+        }
         if self.started_at_unix_ms == 0 {
             self.started_at_unix_ms = record.timestamp_unix_ms;
         }
@@ -109,25 +141,28 @@ impl StatsLedger {
 
         self.total_calls = self.total_calls.saturating_add(1);
         self.total_duration_ms = self.total_duration_ms.saturating_add(record.duration_ms);
-        self.total_baseline_ms = self.total_baseline_ms.saturating_add(record.baseline_ms);
-        self.total_time_saved_ms = self.total_time_saved_ms.saturating_add(time_saved_ms);
+        self.total_baseline_ms = self
+            .total_baseline_ms
+            .saturating_add(baseline.unwrap_or_default());
+        self.total_saved_ms = self.total_saved_ms.saturating_add(time_saved_ms);
         self.total_output_bytes = self.total_output_bytes.saturating_add(record.output_bytes);
         self.total_baseline_bytes = self
             .total_baseline_bytes
-            .saturating_add(record.baseline_bytes);
+            .saturating_add(record.raw_bytes.unwrap_or_default());
         self.total_tokens_saved = self.total_tokens_saved.saturating_add(tokens_saved);
 
-        let tool_entry = self.by_tool.entry(record.tool.clone()).or_default();
-        tool_entry.calls = tool_entry.calls.saturating_add(1);
-        tool_entry.duration_ms = tool_entry.duration_ms.saturating_add(record.duration_ms);
-        tool_entry.time_saved_ms = tool_entry.time_saved_ms.saturating_add(time_saved_ms);
-        tool_entry.tokens_saved = tool_entry.tokens_saved.saturating_add(tokens_saved);
-
-        let lang_entry = self.by_language.entry(record.language.clone()).or_default();
-        lang_entry.calls = lang_entry.calls.saturating_add(1);
-        lang_entry.duration_ms = lang_entry.duration_ms.saturating_add(record.duration_ms);
-        lang_entry.time_saved_ms = lang_entry.time_saved_ms.saturating_add(time_saved_ms);
-        lang_entry.tokens_saved = lang_entry.tokens_saved.saturating_add(tokens_saved);
+        for (map, key) in [
+            (&mut self.by_tool, &record.tool),
+            (&mut self.by_language, &record.language),
+            (&mut self.by_client, &record.client),
+            (&mut self.by_workspace, &record.workspace),
+        ] {
+            let entry = map.entry(key.clone()).or_default();
+            entry.calls = entry.calls.saturating_add(1);
+            entry.duration_ms = entry.duration_ms.saturating_add(record.duration_ms);
+            entry.time_saved_ms = entry.time_saved_ms.saturating_add(time_saved_ms);
+            entry.tokens_saved = entry.tokens_saved.saturating_add(tokens_saved);
+        }
 
         if self.recent_calls.len() >= MAX_RECENT_CALLS {
             self.recent_calls.pop_front();
@@ -166,7 +201,7 @@ impl StatsLedger {
         }
         let saved = self
             .total_baseline_bytes
-            .saturating_sub(self.total_output_bytes);
+            .saturating_sub(self.comparable_output_bytes);
         round_one_decimal((saved as f64 / self.total_baseline_bytes as f64) * 100.0)
     }
 
@@ -269,9 +304,34 @@ pub fn load_ledger_from(path: &Path) -> Result<StatsLedger> {
         return Ok(StatsLedger::new(now_unix_ms()));
     }
     let mut ledger: StatsLedger = serde_json::from_str(&raw)?;
-    if ledger.version == 0 {
+    if ledger.version < STATS_LEDGER_VERSION {
+        // v1 saved estimates cannot be recovered as measurements.
         ledger.version = STATS_LEDGER_VERSION;
+        ledger.total_baseline_ms = 0;
+        ledger.total_baseline_bytes = 0;
+        ledger.total_tokens_saved = 0;
+        for entry in ledger
+            .by_tool
+            .values_mut()
+            .chain(ledger.by_language.values_mut())
+        {
+            entry.tokens_saved = 0;
+            entry.time_saved_ms = 0;
+        }
+        for call in &mut ledger.recent_calls {
+            call.tokens_saved = 0;
+            call.client = "Unknown".into();
+        }
+        ledger.by_client.insert(
+            "Unknown".into(),
+            ToolStats {
+                calls: ledger.total_calls,
+                duration_ms: ledger.total_duration_ms,
+                ..Default::default()
+            },
+        );
     }
+    ledger.has_measured_baseline = !ledger.workspace_baselines.is_empty();
     while ledger.recent_calls.len() > MAX_RECENT_CALLS {
         ledger.recent_calls.pop_front();
     }
@@ -355,41 +415,31 @@ pub fn reset_ledger_at(path: &Path) -> Result<StatsLedger> {
     Ok(fresh)
 }
 
-/// Estimates conservative, honest `(baseline_ms, baseline_bytes)` for a semantic tool call.
-pub fn estimate_baseline(
-    tool: &str,
-    language: &str,
-    output_bytes: u64,
-    target_file_bytes: Option<u64>,
-) -> (u64, u64) {
-    match tool {
-        "outline" => {
-            let baseline_bytes =
-                target_file_bytes.unwrap_or_else(|| output_bytes.saturating_mul(4).max(1024));
-            (150, baseline_bytes)
-        }
-        "check" | "hook" => {
-            let baseline_ms = match language {
-                "rust" => 4_000,
-                "typescript" | "javascript" => 2_500,
-                "python" => 1_800,
-                "go" => 2_000,
-                _ => 1_500,
-            };
-            let baseline_bytes = output_bytes.max(1_024);
-            (baseline_ms, baseline_bytes)
-        }
-        "impact" => {
-            let baseline_bytes = output_bytes.saturating_mul(3).max(2_048);
-            (1_200, baseline_bytes)
-        }
-        "context" => {
-            let baseline_bytes =
-                target_file_bytes.unwrap_or_else(|| output_bytes.saturating_mul(4).max(2_048));
-            (800, baseline_bytes)
-        }
-        _ => (500, output_bytes),
-    }
+pub(crate) fn record_baseline(
+    path: &Path,
+    root: &Path,
+    command: String,
+    baseline_ms: u64,
+) -> Result<()> {
+    let _guard = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ledger = load_ledger_from(path)?;
+    let timestamp_unix_ms = now_unix_ms();
+    ledger.updated_at_unix_ms = timestamp_unix_ms;
+    ledger.workspace_baselines.insert(
+        normalize_display_path(root),
+        WorkspaceBaseline {
+            baseline_ms,
+            command,
+            timestamp_unix_ms,
+        },
+    );
+    ledger.has_measured_baseline = true;
+    save_ledger_atomic(path, &ledger)
+}
+
+// Convert only measured byte reductions to four-byte token equivalents.
+fn tokens_saved(raw: Option<u64>, output: u64) -> u64 {
+    raw.unwrap_or_default().saturating_sub(output) / 4
 }
 
 /// Builds a `CallRecord` from a real measured invocation.
@@ -405,24 +455,25 @@ pub fn build_call_record(
         .unwrap_or_else(|| "unknown".to_string());
 
     let workspace = resolve_workspace_label(target_file);
-    let target_file_bytes = target_file.and_then(|p| fs::metadata(p).ok().map(|m| m.len()));
-
+    let raw_bytes = match tool {
+        "outline" | "context" => target_file
+            .and_then(|p| fs::metadata(p).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len()),
+        _ => None,
+    };
     let duration_ms = duration.as_millis().min(u64::MAX as u128) as u64;
-    let (baseline_ms, baseline_bytes) =
-        estimate_baseline(tool, &language, output_bytes, target_file_bytes);
-    let bytes_saved = baseline_bytes.saturating_sub(output_bytes);
-    let tokens_saved = bytes_saved / 4;
-
     CallRecord {
         timestamp_unix_ms: now_unix_ms(),
         tool: tool.to_string(),
         workspace,
         language,
         duration_ms,
-        baseline_ms,
+        saved_ms: None,
+        client: "Unknown".into(),
         output_bytes,
-        baseline_bytes,
-        tokens_saved,
+        raw_bytes,
+        tokens_saved: tokens_saved(raw_bytes, output_bytes),
     }
 }
 
@@ -436,7 +487,24 @@ pub fn record_tool_invocation(
     duration: Duration,
     output_bytes: u64,
 ) {
-    let record = build_call_record(tool, target_file, duration, output_bytes);
+    record_for_client(
+        tool,
+        target_file,
+        duration,
+        output_bytes,
+        &detect_client(None, "CLI"),
+    );
+}
+
+pub(crate) fn record_for_client(
+    tool: &str,
+    target_file: Option<&Path>,
+    duration: Duration,
+    output_bytes: u64,
+    client: &str,
+) {
+    let mut record = build_call_record(tool, target_file, duration, output_bytes);
+    record.client = client.into();
     let _ = append_record_to(&default_stats_path(), record);
 }
 
@@ -461,12 +529,16 @@ pub fn format_stats_table(snapshot: &StatsSnapshot) -> String {
         default_stats_path().display()
     ));
 
+    let saved = |ms| {
+        if ledger.has_measured_baseline {
+            format_duration_ms(ms)
+        } else {
+            "not measured".into()
+        }
+    };
     let summary_rows = vec![
         ("Total Semantic Calls", format_count(ledger.total_calls)),
-        (
-            "Total Time Saved",
-            format_duration_ms(ledger.total_time_saved_ms),
-        ),
+        ("Total Time Saved", saved(ledger.total_saved_ms)),
         (
             "Total Tokens Saved",
             format!(
@@ -527,7 +599,7 @@ pub fn format_stats_table(snapshot: &StatsSnapshot) -> String {
                 tool,
                 format_count(st.calls),
                 avg,
-                format_duration_ms(st.time_saved_ms),
+                saved(st.time_saved_ms),
                 format_count(st.tokens_saved)
             ));
         }
@@ -551,7 +623,7 @@ pub fn format_stats_table(snapshot: &StatsSnapshot) -> String {
                 lang,
                 format_count(st.calls),
                 avg,
-                format_duration_ms(st.time_saved_ms),
+                saved(st.time_saved_ms),
                 format_count(st.tokens_saved)
             ));
         }
@@ -617,7 +689,8 @@ fn resolve_workspace_label(target_file: Option<&Path>) -> String {
 }
 
 fn normalize_display_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
+    let canonical = fs::canonicalize(path).ok();
+    let raw = canonical.as_deref().unwrap_or(path).to_string_lossy();
     strip_windows_verbatim_prefix(&raw).replace('\\', "/")
 }
 
@@ -637,18 +710,17 @@ mod tests {
     use super::*;
 
     fn sample_record(idx: u64, tool: &str, lang: &str, duration_ms: u64) -> CallRecord {
-        let (baseline_ms, baseline_bytes) = estimate_baseline(tool, lang, 200, Some(4_200));
-        let tokens_saved = baseline_bytes.saturating_sub(200) / 4;
         CallRecord {
             timestamp_unix_ms: 1_700_000_000_000 + idx * 1000,
             tool: tool.to_string(),
             workspace: "/repo/demo".to_string(),
             language: lang.to_string(),
             duration_ms,
-            baseline_ms,
+            saved_ms: None,
+            client: "CLI".into(),
             output_bytes: 200,
-            baseline_bytes,
-            tokens_saved,
+            raw_bytes: None,
+            tokens_saved: 0,
         }
     }
 
@@ -726,9 +798,10 @@ mod tests {
                 workspace: "/repo".to_string(),
                 language: "rust".to_string(),
                 duration_ms: dur,
-                baseline_ms: 150,
+                saved_ms: None,
+                client: "CLI".into(),
                 output_bytes: 200,
-                baseline_bytes: 1_000,
+                raw_bytes: Some(1_000),
                 tokens_saved: 200,
             });
         }
@@ -737,33 +810,52 @@ mod tests {
         assert_eq!(snap.avg_latency_ms, 27.5);
         assert_eq!(snap.median_latency_ms, 25.0);
         assert_eq!(snap.token_reduction_pct, 80.0);
-        assert_eq!(snap.ledger.total_time_saved_ms, 490);
+        assert_eq!(snap.ledger.total_saved_ms, 0);
         assert_eq!(snap.ledger.total_tokens_saved, 800);
     }
 
     #[test]
-    fn baseline_estimation_clamps_honestly_and_uses_file_size() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("demo.rs");
-        fs::write(&file, "pub fn hi() {}\n".repeat(100)).unwrap();
-        let file_len = fs::metadata(&file).unwrap().len();
-
-        let rec = build_call_record("outline", Some(&file), Duration::from_millis(200), 100);
-        assert_eq!(rec.language, "rust");
-        assert_eq!(rec.baseline_ms, 150);
-        assert_eq!(rec.baseline_bytes, file_len);
-        assert_eq!(rec.tokens_saved, (file_len - 100) / 4);
-
-        // Slow duration > baseline must saturate time_saved_ms to 0.
+    fn savings_require_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.rs");
+        fs::write(&file, "fn main() {}").unwrap();
         let mut ledger = StatsLedger::new(1);
-        ledger.record(rec);
-        assert_eq!(ledger.total_time_saved_ms, 0);
+        for tool in ["check", "hook", "impact", "context", "outline"] {
+            let rec = build_call_record(tool, None, Duration::ZERO, 1);
+            assert_eq!((rec.raw_bytes, rec.tokens_saved), (None, 0));
+            ledger.record(rec);
+            assert_eq!(ledger.recent_calls.back().unwrap().saved_ms, None);
+        }
+        assert!(format_stats_table(&ledger.into_snapshot()).contains("not measured"));
+        let rec = build_call_record("outline", Some(&file), Duration::ZERO, 4);
+        assert_eq!((rec.raw_bytes, rec.tokens_saved), (Some(12), 2));
+    }
 
-        // Check with output larger than 1024 bytes must produce 0 tokens_saved (never negative).
-        let (check_ms, check_bytes) = estimate_baseline("check", "rust", 2_000, None);
-        assert_eq!(check_ms, 4_000);
-        assert_eq!(check_bytes, 2_000);
-        assert_eq!(check_bytes.saturating_sub(2_000) / 4, 0);
+    #[test]
+    fn migration_discards_estimates_but_keeps_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger");
+        let mut old = StatsLedger::new(1);
+        old.record(sample_record(1, "check", "rust", 12));
+        let mut data = serde_json::to_value(old).unwrap();
+        data["version"] = 1.into();
+        data["total_time_saved_ms"] = 99.into();
+        data["total_tokens_saved"] = 42.into();
+        data["recent_calls"][0]
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| !matches!(k.as_str(), "raw_bytes" | "client" | "saved_ms"));
+        fs::write(&path, data.to_string()).unwrap();
+        let ledger = load_ledger_from(&path).unwrap();
+        assert_eq!(
+            (
+                ledger.total_duration_ms,
+                ledger.total_saved_ms,
+                ledger.total_tokens_saved
+            ),
+            (12, 0, 0)
+        );
+        assert_eq!(ledger.recent_calls[0].client, "Unknown");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::error::Result;
-use crate::stats::record_tool_invocation;
+use crate::stats::{detect_client, record_for_client};
 use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::impact::{execute_impact, format_impact_text};
@@ -152,6 +152,7 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut client = String::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -166,7 +167,7 @@ where
         }
 
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_jsonrpc_message(msg, backend, logger).await,
+            Ok(msg) => handle_jsonrpc_message(msg, &mut client, backend, logger).await,
             Err(err) => {
                 logger.warn("mcp:parse", &format!("invalid JSON-RPC line: {err}"));
                 Some(jsonrpc_error(Value::Null, -32700, "Parse error"))
@@ -186,6 +187,7 @@ where
 
 async fn handle_jsonrpc_message(
     msg: Value,
+    client: &mut String,
     backend: &ToolBackend,
     logger: &FileLogger,
 ) -> Option<Value> {
@@ -212,6 +214,11 @@ async fn handle_jsonrpc_message(
     let reply = match method {
         // Ultra-fast initialize: never block on daemon or LSP warmup.
         "initialize" => {
+            *client = params
+                .pointer("/clientInfo/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let proto = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
@@ -236,7 +243,7 @@ async fn handle_jsonrpc_message(
         "resources/templates/list" => jsonrpc_ok(req_id, json!({ "resourceTemplates": [] })),
         "prompts/list" => jsonrpc_ok(req_id, json!({ "prompts": [] })),
         "tools/list" => jsonrpc_ok(req_id, mcp_tools_list_result()),
-        "tools/call" => handle_tool_call(req_id, &params, backend, logger).await,
+        "tools/call" => handle_tool_call(req_id, &params, backend, logger, client).await,
         other => {
             logger.warn("mcp:rpc", &format!("unknown method requested: {other}"));
             jsonrpc_error(req_id, -32601, &format!("Method not found: {other}"))
@@ -251,6 +258,7 @@ async fn handle_tool_call(
     params: &Value,
     backend: &ToolBackend,
     logger: &FileLogger,
+    client: &str,
 ) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(req_id, -32602, "Missing tool name");
@@ -329,7 +337,13 @@ async fn handle_tool_call(
     match result {
         Ok(text) => {
             let elapsed = started.elapsed();
-            record_tool_invocation(name, target_file.as_deref(), elapsed, text.len() as u64);
+            record_for_client(
+                name,
+                target_file.as_deref(),
+                elapsed,
+                text.len() as u64,
+                &detect_client(Some(client), "Unknown"),
+            );
             jsonrpc_ok(
                 req_id,
                 json!({

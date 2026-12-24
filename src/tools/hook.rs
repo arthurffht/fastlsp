@@ -8,7 +8,7 @@ use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
 use crate::lsp::uri::path_to_uri;
-use crate::stats::record_tool_invocation;
+use crate::stats::{detect_client, record_for_client};
 use crate::tools::check::execute_check;
 use crate::tools::{format_path_display, ToolBackend};
 
@@ -47,7 +47,6 @@ pub async fn execute_hook(file: &Path) -> Result<()> {
             return Ok(());
         }
     };
-    let elapsed = started.elapsed();
 
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let target_uri = path_to_uri(&canonical).ok();
@@ -56,7 +55,13 @@ pub async fn execute_hook(file: &Path) -> Result<()> {
     let block =
         format_hook_error_block(&summary, target_uri.as_deref(), &canonical, cwd.as_deref());
     let output_bytes = block.as_ref().map_or(0, |b| b.len() as u64);
-    record_tool_invocation("hook", Some(&canonical), elapsed, output_bytes);
+    record_for_client(
+        "hook",
+        Some(&canonical),
+        started.elapsed(),
+        output_bytes,
+        &detect_client(None, "Unknown"),
+    );
 
     if let Some(block) = block {
         let mut stdout = io::stdout().lock();
