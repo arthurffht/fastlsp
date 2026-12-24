@@ -16,6 +16,14 @@ pub enum ConfigAction {
     Unchanged,
 }
 
+/// Detailed outcome of a client config update, including an optional unified diff preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigUpdate {
+    pub action: ConfigAction,
+    pub backup: Option<PathBuf>,
+    pub diff: Option<String>,
+}
+
 /// Renders a ready-to-paste MCP server snippet in JSON or TOML format.
 pub fn render_config_snippet(format: PrintConfigFormat) -> String {
     match format {
@@ -41,13 +49,17 @@ pub fn apply_client_config(
     path: &Path,
     uninstall: bool,
     dry_run: bool,
-) -> Result<(ConfigAction, Option<PathBuf>)> {
+) -> Result<ConfigUpdate> {
     let existed = path.is_file();
     let original = if existed {
         fs::read_to_string(path)?
     } else {
         if uninstall {
-            return Ok((ConfigAction::Unchanged, None));
+            return Ok(ConfigUpdate {
+                action: ConfigAction::Unchanged,
+                backup: None,
+                diff: None,
+            });
         }
         String::new()
     };
@@ -70,7 +82,11 @@ pub fn apply_client_config(
     };
 
     if !changed {
-        return Ok((ConfigAction::Unchanged, None));
+        return Ok(ConfigUpdate {
+            action: ConfigAction::Unchanged,
+            backup: None,
+            diff: None,
+        });
     }
 
     let action = if uninstall {
@@ -87,8 +103,16 @@ pub fn apply_client_config(
         None
     };
 
+    let diff = Some(crate::install::render_unified_diff(
+        path, existed, &original, &updated,
+    ));
+
     if dry_run {
-        return Ok((action, planned_backup));
+        return Ok(ConfigUpdate {
+            action,
+            backup: planned_backup,
+            diff,
+        });
     }
 
     if let Some(parent) = path.parent() {
@@ -102,7 +126,11 @@ pub fn apply_client_config(
     }
 
     fs::write(path, updated)?;
-    Ok((action, planned_backup))
+    Ok(ConfigUpdate {
+        action,
+        backup: planned_backup,
+        diff,
+    })
 }
 
 /// Losslessly inserts or updates `[mcp_servers.fastlsp]` in a TOML document using

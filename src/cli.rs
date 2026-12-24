@@ -13,10 +13,10 @@ use crate::daemon::registry::{
 use crate::daemon::server::{
     query_daemon_status_if_running, run_foreground_daemon, send_daemon_request, DaemonConfig,
 };
-use crate::error::{FastLspError, Result};
+use crate::error::Result;
 use crate::install::{
-    format_install_reports, print_config_snippet, run_install, ClientTarget, InstallOptions,
-    PrintConfigFormat,
+    detect_installed_clients, format_install_run_report, print_config_snippet, resolve_home_dir,
+    run_install_full, ClientTarget, InstallOptions, PrintConfigFormat,
 };
 use crate::ipc::ipc_endpoint_display;
 use crate::mcp::stdio::run_mcp_stdio;
@@ -172,9 +172,13 @@ pub struct UiArgs {
     #[arg(long, default_value_t = DEFAULT_UI_PORT)]
     pub port: u16,
 
-    /// Do not open the dashboard URL in the default browser.
+    /// Do not open the dashboard URL automatically.
     #[arg(long)]
     pub no_open: bool,
+
+    /// Force opening the dashboard in a normal browser tab instead of app-window mode.
+    #[arg(long)]
+    pub browser: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -208,6 +212,10 @@ pub struct InstallArgs {
     /// Inject (or remove with --uninstall) the reversible fastlsp behavioral rules block.
     #[arg(long)]
     pub with_rules: bool,
+
+    /// Skip creating (or removing) the Windows Start Menu shortcut.
+    #[arg(long)]
+    pub no_shortcut: bool,
 
     /// Print a ready-to-paste MCP configuration snippet for other clients.
     #[arg(long, value_enum)]
@@ -260,7 +268,7 @@ pub async fn run() -> Result<()> {
         Commands::Bench(args) => handle_bench(args).await,
         Commands::Install(args) => handle_install(args),
         Commands::Stats(args) => handle_stats(args),
-        Commands::Ui(args) => run_ui_server(args.port, args.no_open).await,
+        Commands::Ui(args) => run_ui_server(args.port, args.no_open, args.browser).await,
     }
 }
 
@@ -529,18 +537,15 @@ fn handle_install(args: InstallArgs) -> Result<()> {
         return Ok(());
     }
 
-    let client = args.client.ok_or_else(|| {
-        FastLspError::Config(
-            "specify --client <codex|claude|antigravity|all> or --print-config <json|toml>"
-                .to_string(),
-        )
-    })?;
-
-    let targets = match client {
-        ClientArg::Codex => vec![ClientTarget::Codex],
-        ClientArg::Claude => vec![ClientTarget::Claude],
-        ClientArg::Antigravity => vec![ClientTarget::Antigravity],
-        ClientArg::All => ClientTarget::ALL.to_vec(),
+    let targets = match args.client {
+        Some(ClientArg::Codex) => vec![ClientTarget::Codex],
+        Some(ClientArg::Claude) => vec![ClientTarget::Claude],
+        Some(ClientArg::Antigravity) => vec![ClientTarget::Antigravity],
+        Some(ClientArg::All) => ClientTarget::ALL.to_vec(),
+        None => {
+            let home = resolve_home_dir(args.home.as_deref())?;
+            detect_installed_clients(&home)
+        }
     };
 
     let opts = InstallOptions {
@@ -548,11 +553,12 @@ fn handle_install(args: InstallArgs) -> Result<()> {
         dry_run: args.dry_run,
         uninstall: args.uninstall,
         with_rules: args.with_rules,
+        no_shortcut: args.no_shortcut,
         home_dir: args.home,
     };
 
-    let reports = run_install(&opts)?;
-    println!("{}", format_install_reports(&reports, args.dry_run));
+    let report = run_install_full(&opts)?;
+    println!("{}", format_install_run_report(&report, args.dry_run));
     Ok(())
 }
 
@@ -599,5 +605,62 @@ mod tests {
         assert!(check_wsl_mnt_path("/mnt/c/Users/arthur/repo").is_some());
         assert!(check_wsl_mnt_path("/mnt/d/work/app").is_some());
         assert!(check_wsl_mnt_path("/home/arthur/projects/fastlsp").is_none());
+    }
+
+    #[test]
+    fn parses_ui_cli_flags_including_browser_and_no_open() {
+        let default_ui = Cli::try_parse_from(["fastlsp", "ui"]).unwrap();
+        match default_ui.command {
+            Commands::Ui(args) => {
+                assert_eq!(args.port, DEFAULT_UI_PORT);
+                assert!(!args.no_open);
+                assert!(!args.browser);
+            }
+            _ => panic!("expected Ui subcommand"),
+        }
+
+        let browser_ui =
+            Cli::try_parse_from(["fastlsp", "ui", "--port", "8080", "--browser"]).unwrap();
+        match browser_ui.command {
+            Commands::Ui(args) => {
+                assert_eq!(args.port, 8080);
+                assert!(!args.no_open);
+                assert!(args.browser);
+            }
+            _ => panic!("expected Ui subcommand"),
+        }
+
+        let no_open_ui =
+            Cli::try_parse_from(["fastlsp", "ui", "--port", "0", "--no-open"]).unwrap();
+        match no_open_ui.command {
+            Commands::Ui(args) => {
+                assert_eq!(args.port, 0);
+                assert!(args.no_open);
+                assert!(!args.browser);
+            }
+            _ => panic!("expected Ui subcommand"),
+        }
+    }
+
+    #[test]
+    fn parses_install_cli_flags_including_dry_run_and_no_shortcut() {
+        let dry = Cli::try_parse_from(["fastlsp", "install", "--dry-run"]).unwrap();
+        match dry.command {
+            Commands::Install(args) => {
+                assert!(args.client.is_none());
+                assert!(args.dry_run);
+                assert!(!args.no_shortcut);
+            }
+            _ => panic!("expected Install subcommand"),
+        }
+
+        let no_sc = Cli::try_parse_from(["fastlsp", "install", "--no-shortcut"]).unwrap();
+        match no_sc.command {
+            Commands::Install(args) => {
+                assert!(!args.dry_run);
+                assert!(args.no_shortcut);
+            }
+            _ => panic!("expected Install subcommand"),
+        }
     }
 }

@@ -4,6 +4,31 @@ All notable changes to `fastlsp` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **Native App-Window Mode for `fastlsp ui`**:
+  - Launches the local dashboard in frameless app-window mode (`--app=http://127.0.0.1:<port>`) using installed Edge, Chrome, or Chromium, with automatic fallback to the OS default browser.
+  - Added `fastlsp ui --browser` to force opening in a normal browser tab.
+  - Embedded `CARGO_PKG_VERSION` directly into the initial dashboard footer alongside live `/api/status` version updates.
+- **Previewable & Reversible `fastlsp install`**:
+  - `fastlsp install --dry-run` now auto-detects installed MCP client configs when `--client` is omitted, prints a readable unified diff preview of every planned file change, previews Windows Start Menu shortcut creation, and guarantees zero filesystem side effects.
+  - Creates reversible `<path>.fastlsp.bak` backups before writing to any existing config file while preserving all pre-existing MCP server entries and unrelated keys.
+  - On Windows, creates a Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastlsp.lnk`) pointing to the active `fastlsp.exe`, with `--no-shortcut` to opt out and clean removal on `--uninstall`.
+- **One-Line Release Installers**:
+  - Added root `install.sh` (macOS & Linux, x86_64 & arm64) and `install.ps1` (Windows x64 & ARM64) fetching GitHub Releases with strict `SHA256SUMS.txt` verification and PATH guidance/registration.
+- **Reproducible Benchmark Scripts**:
+  - Added `bench/reproduce.sh` and `bench/reproduce.ps1` supporting both local workspace benchmarking (`fastlsp bench`) and `--standard` corpus runs against pinned `fastapi`, `zod`, and `ripgrep` commits.
+
+### Security & Reliability
+
+- **Strict Workspace Path Confinement**:
+  - Enforced canonical workspace-root confinement across `check`, `impact`, `context`, `outline`, and daemon RPC handlers, rejecting path-traversal escapes (`../../...`), symlinks resolving outside the workspace, and out-of-workspace absolute paths.
+- **Child LSP Lifecycle Guardrails**:
+  - Added configurable idle timeout via `FASTLSP_IDLE_TIMEOUT_SECS` (default 900s, safely clamped between 30s and 86,400s).
+  - Hardened child language server teardown with bounded LSP `shutdown`/`exit` waits, dedicated Unix process groups (`SIGTERM` -> `SIGKILL`), Windows process-tree termination via Win32 ToolHelp snapshots + Job Objects, and `kill_on_drop(true)`.
+
 ## [0.2.1] - 2026-12-24
 
 ### Added

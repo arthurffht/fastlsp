@@ -8,7 +8,7 @@ use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
 use crate::lsp::fuzzy::locate_symbol_1based;
 use crate::lsp::uri::uri_to_path;
-use crate::tools::{format_uri_display, ToolBackend};
+use crate::tools::{confine_to_current_workspace, format_uri_display, ToolBackend};
 
 /// Normalized definition location returned by `context`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +42,7 @@ pub async fn execute_context(
     symbol: &str,
     line_hint: Option<u32>,
 ) -> Result<ContextSummary> {
-    let abs = fs::canonicalize(file)?;
+    let (abs, workspace_root) = confine_to_current_workspace(file)?;
     let content = fs::read_to_string(&abs)?;
     let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
         FastLspError::Protocol(format!("symbol '{symbol}' not found in {}", abs.display()))
@@ -53,6 +53,7 @@ pub async fn execute_context(
             "lsp/context",
             json!({
                 "file": abs.display().to_string(),
+                "workspace_root": workspace_root.display().to_string(),
                 "symbol": symbol,
                 "line_hint": located.line + 1
             }),

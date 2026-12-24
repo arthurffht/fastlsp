@@ -1,11 +1,10 @@
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::Result;
-use crate::tools::{format_uri_display, ToolBackend};
+use crate::tools::{confine_to_current_workspace, format_uri_display, ToolBackend};
 
 /// Compact outline item normalized from LSP `DocumentSymbol` or `SymbolInformation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,11 +31,14 @@ pub struct OutlineSummary {
 
 /// Executes `outline` against the warm daemon (or sandbox fallback).
 pub async fn execute_outline(backend: &ToolBackend, file: &Path) -> Result<OutlineSummary> {
-    let abs = fs::canonicalize(file)?;
+    let (abs, workspace_root) = confine_to_current_workspace(file)?;
     let resp = backend
         .request(
             "lsp/outline",
-            json!({ "file": abs.display().to_string() }),
+            json!({
+                "file": abs.display().to_string(),
+                "workspace_root": workspace_root.display().to_string()
+            }),
             true,
         )
         .await?;

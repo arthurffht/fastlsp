@@ -18,6 +18,9 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
     TOKEN_USER,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -26,8 +29,9 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
-    WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    STARTUPINFOW,
 };
 
 use crate::error::{FastLspError, Result};
@@ -409,6 +413,90 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// Computes all transitive descendant PIDs of `root_pid` from `(pid, parent_pid)` pairs,
+/// returned in leaves-first order so children are terminated before their parents.
+pub fn collect_descendant_pids(root_pid: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+
+    let mut bfs_order = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        for &(pid, parent_pid) in pairs {
+            if parent_pid == current && pid != 0 && visited.insert(pid) {
+                bfs_order.push(pid);
+                queue.push_back(pid);
+            }
+        }
+    }
+
+    bfs_order.reverse();
+    bfs_order
+}
+
+/// Terminates `root_pid` and every transitive child process in its process tree so
+/// wrapper shims (`rustup`, `node`, `cmd`) cannot leave orphaned language servers behind.
+pub fn terminate_process_tree(root_pid: u32) {
+    if root_pid == 0 {
+        return;
+    }
+
+    let pairs = snapshot_process_parents();
+    let descendants = collect_descendant_pids(root_pid, &pairs);
+
+    for pid in descendants {
+        terminate_single_pid(pid);
+    }
+    terminate_single_pid(root_pid);
+}
+
+fn snapshot_process_parents() -> Vec<(u32, u32)> {
+    // SAFETY: Creates a read-only process snapshot via Win32 ToolHelp API.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    // SAFETY: Zero-initialized `PROCESSENTRY32W` with `dwSize` set to struct size.
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+    // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            out.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            // SAFETY: Advances to next process entry in the snapshot.
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+
+    // SAFETY: Closes ToolHelp snapshot handle.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    out
+}
+
+fn terminate_single_pid(pid: u32) {
+    // SAFETY: Opens process strictly with `PROCESS_TERMINATE` rights.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pid) };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: `handle` is a valid process handle with `PROCESS_TERMINATE`.
+    unsafe {
+        let _ = TerminateProcess(handle, 1);
+        CloseHandle(handle);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +512,30 @@ mod tests {
 
         let rss = process_rss_bytes(std::process::id()).unwrap();
         assert!(rss > 0);
+    }
+
+    #[test]
+    fn collects_descendant_pids_leaves_first_and_handles_cycles() {
+        let pairs = vec![
+            (100, 1),
+            (200, 100),
+            (201, 100),
+            (300, 200),
+            (301, 201),
+            // Unrelated process
+            (999, 1),
+            // Synthetic cycle to verify termination safety
+            (400, 300),
+            (300, 400),
+        ];
+        let descendants = collect_descendant_pids(100, &pairs);
+        assert_eq!(descendants.len(), 5);
+        assert!(!descendants.contains(&100));
+        assert!(!descendants.contains(&999));
+        // Leaf 400 must appear before its parent 300, and 300 before 200.
+        let pos = |p: u32| descendants.iter().position(|&x| x == p).unwrap();
+        assert!(pos(400) < pos(300));
+        assert!(pos(300) < pos(200));
+        assert!(pos(301) < pos(201));
     }
 }

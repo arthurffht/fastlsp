@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -278,6 +278,179 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Resolves the canonical workspace root enclosing `base_dir`.
+///
+/// Prefers the enclosing Git worktree root when inside a Git repository, then
+/// falls back to the nearest language manifest directory, and finally to `base_dir`.
+pub fn resolve_workspace_root(base_dir: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(base_dir)?;
+    let dir = if canonical.is_dir() {
+        canonical
+    } else {
+        canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(canonical)
+    };
+
+    if let Some(wt) = detect_git_worktree(&dir) {
+        return Ok(wt.worktree_root);
+    }
+
+    if let Some(manifest_dir) = find_nearest_any_manifest(&dir) {
+        return Ok(canonicalize_best_effort(&manifest_dir));
+    }
+
+    Ok(dir)
+}
+
+fn find_nearest_any_manifest(start_dir: &Path) -> Option<PathBuf> {
+    const PRIMARY_MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "tsconfig.json",
+        "jsconfig.json",
+        "pyproject.toml",
+        "pyrightconfig.json",
+        "go.mod",
+    ];
+    let mut fallback_hit: Option<PathBuf> = None;
+
+    for ancestor in start_dir.ancestors() {
+        if PRIMARY_MANIFESTS
+            .iter()
+            .any(|name| ancestor.join(name).is_file())
+        {
+            return Some(ancestor.to_path_buf());
+        }
+        if fallback_hit.is_none() && ancestor.join("package.json").is_file() {
+            fallback_hit = Some(ancestor.to_path_buf());
+        }
+    }
+
+    fallback_hit
+}
+
+/// Canonicalizes `requested` (resolved relative to `workspace_root` when relative)
+/// and rejects any path traversal, symlink escape, or out-of-workspace absolute path.
+pub fn confine_path_to_workspace(requested: &Path, workspace_root: &Path) -> Result<PathBuf> {
+    confine_path_in_workspace(requested, workspace_root, workspace_root)
+}
+
+/// Canonicalizes `requested` (resolved relative to `base_dir` when relative)
+/// and enforces strict confinement within `workspace_root`.
+///
+/// Rejects:
+/// - Relative traversal escapes (e.g., `../../etc/passwd`)
+/// - Symlinks resolving outside `workspace_root`
+/// - Absolute paths outside `workspace_root`
+pub fn confine_path_in_workspace(
+    requested: &Path,
+    base_dir: &Path,
+    workspace_root: &Path,
+) -> Result<PathBuf> {
+    let canon_root = fs::canonicalize(workspace_root)?;
+    let canon_base = fs::canonicalize(base_dir)?;
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canon_base.join(requested)
+    };
+
+    match fs::canonicalize(&candidate) {
+        Ok(canon_target) => {
+            if is_path_within_root(&canon_target, &canon_root) {
+                Ok(canon_target)
+            } else {
+                Err(FastLspError::SecurityPolicy(format!(
+                    "path '{}' resolves to '{}' which is outside workspace root '{}'",
+                    requested.display(),
+                    normalize_key_path(&canon_target),
+                    normalize_key_path(&canon_root),
+                )))
+            }
+        }
+        Err(io_err) => {
+            // Even when the target does not exist on disk, detect and explicitly report
+            // path traversal or out-of-workspace escapes as SecurityPolicy violations.
+            let lexical = lexically_normalize(&candidate);
+            if !is_path_within_root(&lexical, &canon_root) {
+                return Err(FastLspError::SecurityPolicy(format!(
+                    "path '{}' escapes workspace root '{}'",
+                    requested.display(),
+                    normalize_key_path(&canon_root),
+                )));
+            }
+            if let Some(parent) = candidate.parent() {
+                if let Ok(canon_parent) = fs::canonicalize(parent) {
+                    if !is_path_within_root(&canon_parent, &canon_root) {
+                        return Err(FastLspError::SecurityPolicy(format!(
+                            "path '{}' escapes workspace root '{}' via symlinked parent",
+                            requested.display(),
+                            normalize_key_path(&canon_root),
+                        )));
+                    }
+                }
+            }
+            Err(FastLspError::Io(io_err))
+        }
+    }
+}
+
+/// Returns true when `target` is equal to or strictly inside `root` by path component,
+/// normalizing Windows verbatim prefixes (`\\?\`) and Windows case-insensitivity.
+pub fn is_path_within_root(target: &Path, root: &Path) -> bool {
+    let target_clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
+        &target.to_string_lossy(),
+    ));
+    let root_clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
+        &root.to_string_lossy(),
+    ));
+
+    let root_comps: Vec<Component<'_>> = root_clean.components().collect();
+    let target_comps: Vec<Component<'_>> = target_clean.components().collect();
+
+    if target_comps.len() < root_comps.len() {
+        return false;
+    }
+
+    root_comps
+        .iter()
+        .zip(target_comps.iter())
+        .all(|(r, t)| components_equal(*r, *t))
+}
+
+fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
+        &path.to_string_lossy(),
+    ));
+    let mut out = PathBuf::new();
+    for comp in clean.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn normalize_key_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = crate::lsp::uri::strip_windows_verbatim_prefix(&raw);
@@ -387,5 +560,60 @@ mod tests {
         let sw = watcher.check_changed().unwrap();
         assert_eq!(sw.previous, "ref: refs/heads/feature-x");
         assert_eq!(sw.current, "ref: refs/heads/feature-y");
+    }
+
+    #[test]
+    fn workspace_path_confinement_allows_in_workspace_and_rejects_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("project");
+        let sibling = tmp.path().join("project-other");
+        let src_dir = workspace.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        let inside_file = src_dir.join("lib.rs");
+        fs::write(&inside_file, "pub fn ok() {}").unwrap();
+        let outside_file = sibling.join("secret.rs");
+        fs::write(&outside_file, "pub fn secret() {}").unwrap();
+
+        // 1. Valid relative and absolute in-workspace paths pass.
+        let ok_rel = confine_path_to_workspace(Path::new("src/lib.rs"), &workspace).unwrap();
+        assert_eq!(ok_rel, fs::canonicalize(&inside_file).unwrap());
+
+        let ok_dotdot =
+            confine_path_in_workspace(Path::new("../src/lib.rs"), &src_dir, &workspace).unwrap();
+        assert_eq!(ok_dotdot, fs::canonicalize(&inside_file).unwrap());
+
+        let ok_abs = confine_path_to_workspace(&inside_file, &workspace).unwrap();
+        assert_eq!(ok_abs, fs::canonicalize(&inside_file).unwrap());
+
+        // 2. Relative traversal escaping workspace root is rejected.
+        let err_rel =
+            confine_path_to_workspace(Path::new("../../etc/passwd"), &workspace).unwrap_err();
+        assert!(matches!(err_rel, FastLspError::SecurityPolicy(_)));
+
+        let err_sibling_rel =
+            confine_path_to_workspace(Path::new("../project-other/secret.rs"), &workspace)
+                .unwrap_err();
+        assert!(matches!(err_sibling_rel, FastLspError::SecurityPolicy(_)));
+
+        // 3. Absolute path outside workspace (including prefix-similar sibling) is rejected.
+        let err_abs = confine_path_to_workspace(&outside_file, &workspace).unwrap_err();
+        assert!(matches!(err_abs, FastLspError::SecurityPolicy(_)));
+
+        // 4. Symlink inside workspace pointing outside workspace is rejected (when OS permits symlink).
+        let link_path = src_dir.join("escape_link.rs");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&outside_file, &link_path);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&outside_file, &link_path);
+
+        if link_res.is_ok() {
+            let err_link = confine_path_to_workspace(&link_path, &workspace).unwrap_err();
+            assert!(
+                matches!(err_link, FastLspError::SecurityPolicy(_)),
+                "expected symlink escape to fail with SecurityPolicy, got: {err_link:?}"
+            );
+        }
     }
 }

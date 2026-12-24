@@ -1,31 +1,35 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::daemon::root::confine_path_to_workspace;
 use crate::error::{FastLspError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
-use crate::tools::{find_representative_source_file, format_uri_display, ToolBackend};
+use crate::tools::{
+    confine_to_current_workspace, find_representative_source_file, format_uri_display, ToolBackend,
+};
 
 /// Resolved target for a `check` invocation.
 #[derive(Debug, Clone)]
 pub struct CheckTarget {
     pub file: PathBuf,
+    pub workspace_root: PathBuf,
     pub workspace_wide: bool,
 }
 
 /// Resolves an optional file or directory path into a canonical target file
-/// and whether workspace-wide diagnostic ordering should be used.
+/// strictly confined within the current workspace root.
 pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
     let raw = match path {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir()?,
     };
-    let canonical = fs::canonicalize(&raw)?;
+    let (canonical, workspace_root) = confine_to_current_workspace(&raw)?;
 
     if canonical.is_file() {
         return Ok(CheckTarget {
             file: canonical,
+            workspace_root,
             workspace_wide: false,
         });
     }
@@ -37,8 +41,10 @@ pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
                 canonical.display()
             ))
         })?;
+        let confined_rep = confine_path_to_workspace(&rep, &workspace_root)?;
         return Ok(CheckTarget {
-            file: fs::canonicalize(rep)?,
+            file: confined_rep,
+            workspace_root,
             workspace_wide: true,
         });
     }
@@ -61,6 +67,7 @@ pub async fn execute_check(
             "lsp/check",
             json!({
                 "file": target.file.display().to_string(),
+                "workspace_root": target.workspace_root.display().to_string(),
                 "workspace_wide": target.workspace_wide
             }),
             true,

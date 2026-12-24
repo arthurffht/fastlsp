@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
-use crate::daemon::root::Language;
+use crate::daemon::root::{confine_path_in_workspace, resolve_workspace_root, Language};
 use crate::daemon::server::{
     send_daemon_request, send_daemon_request_ipc_only, DaemonConfig, DaemonState,
 };
@@ -119,6 +119,17 @@ impl ToolBackend {
         }
         Ok(resp.result.unwrap_or(Value::Null))
     }
+}
+
+/// Resolves `requested` against the current working directory and enforces strict
+/// confinement inside the resolved workspace root.
+///
+/// Returns `(canonical_path, canonical_workspace_root)`.
+pub fn confine_to_current_workspace(requested: &Path) -> Result<(PathBuf, PathBuf)> {
+    let cwd = std::env::current_dir()?;
+    let workspace_root = resolve_workspace_root(&cwd)?;
+    let confined = confine_path_in_workspace(requested, &cwd, &workspace_root)?;
+    Ok((confined, workspace_root))
 }
 
 /// Formats a `file://` URI into a compact, display-friendly path relative to `cwd`

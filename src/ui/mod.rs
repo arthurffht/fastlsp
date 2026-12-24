@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::time::timeout;
 
-use crate::daemon::registry::{detect_installed_servers, ServerDetection};
+use crate::daemon::registry::{detect_installed_servers, resolve_in_path, ServerDetection};
 use crate::daemon::server::query_daemon_status_if_running;
 use crate::error::Result;
 use crate::ipc::{ipc_endpoint_display, process_rss_bytes};
@@ -21,10 +21,23 @@ use crate::stats::{load_default_ledger, reset_default_ledger, StatsLedger};
 /// Default loopback TCP port for `fastlsp ui`.
 pub const DEFAULT_UI_PORT: u16 = 4747;
 
-const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const DASHBOARD_HTML_TEMPLATE: &str = include_str!("dashboard.html");
 const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_DETECT_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// Renders the embedded dashboard HTML with the compiled binary version injected.
+pub fn render_dashboard_html() -> String {
+    DASHBOARD_HTML_TEMPLATE.replace("__FASTLSP_VERSION__", crate::BINARY_VERSION)
+}
+
+/// Resolved command used to launch the local dashboard UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserLaunchCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub app_window: bool,
+}
 
 /// Active workspace snapshot enriched with human-friendly megabyte RSS for the UI.
 #[derive(Debug, Clone, Serialize)]
@@ -151,15 +164,15 @@ impl UiServer {
     }
 }
 
-/// Runs `fastlsp ui [--port <port>] [--no-open]` until interrupted (`Ctrl+C`).
-pub async fn run_ui_server(port: u16, no_open: bool) -> Result<()> {
+/// Runs `fastlsp ui [--port <port>] [--no-open] [--browser]` until interrupted (`Ctrl+C`).
+pub async fn run_ui_server(port: u16, no_open: bool, force_browser: bool) -> Result<()> {
     let server = UiServer::bind(port).await?;
     let url = server.url();
     println!("fastlsp ui listening on {url}");
     let _ = std::io::stdout().flush();
 
     if !no_open {
-        open_browser_best_effort(&url);
+        open_dashboard_best_effort(&url, force_browser);
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -172,35 +185,188 @@ pub async fn run_ui_server(port: u16, no_open: bool) -> Result<()> {
     server.serve_until(shutdown_rx).await
 }
 
-fn open_browser_best_effort(url: &str) {
+/// Resolves the preferred browser launch command for `url`.
+///
+/// Unless `force_browser` is true, prefers native frameless app-window mode
+/// (`--app=<url>`) using Edge, Chrome, or Chromium, falling back cleanly to
+/// the OS default browser when none is available.
+pub fn resolve_browser_launch(url: &str, force_browser: bool) -> BrowserLaunchCommand {
+    if !force_browser {
+        if let Some(cmd) = detect_app_window_browser(url) {
+            return cmd;
+        }
+    }
+    default_browser_launch(url)
+}
+
+/// Builds the OS default browser launch command for opening `url` in a normal tab.
+pub fn default_browser_launch(url: &str) -> BrowserLaunchCommand {
     #[cfg(windows)]
     {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        BrowserLaunchCommand {
+            program: PathBuf::from("cmd"),
+            args: vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                url.to_string(),
+            ],
+            app_window: false,
+        }
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        BrowserLaunchCommand {
+            program: PathBuf::from("open"),
+            args: vec![url.to_string()],
+            app_window: false,
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open")
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        BrowserLaunchCommand {
+            program: PathBuf::from("xdg-open"),
+            args: vec![url.to_string()],
+            app_window: false,
+        }
+    }
+}
+
+/// Pure candidate resolver for app-window capable Chromium-family browsers.
+///
+/// Inspects explicit executable paths first (in preference order), then falls
+/// back to probing `path_binaries` via `path_lookup`.
+pub fn resolve_app_window_browser_from<F, P>(
+    url: &str,
+    candidate_paths: &[PathBuf],
+    path_binaries: &[&str],
+    is_file: F,
+    path_lookup: P,
+) -> Option<BrowserLaunchCommand>
+where
+    F: Fn(&std::path::Path) -> bool,
+    P: Fn(&str) -> Option<PathBuf>,
+{
+    for candidate in candidate_paths {
+        if is_file(candidate) {
+            return Some(BrowserLaunchCommand {
+                program: candidate.clone(),
+                args: vec![format!("--app={url}")],
+                app_window: true,
+            });
+        }
+    }
+
+    for binary in path_binaries {
+        if let Some(found) = path_lookup(binary) {
+            return Some(BrowserLaunchCommand {
+                program: found,
+                args: vec![format!("--app={url}")],
+                app_window: true,
+            });
+        }
+    }
+
+    None
+}
+
+fn detect_app_window_browser(url: &str) -> Option<BrowserLaunchCommand> {
+    let (paths, binaries) = platform_app_window_candidates();
+    resolve_app_window_browser_from(url, &paths, binaries, |p| p.is_file(), resolve_in_path)
+}
+
+fn platform_app_window_candidates() -> (Vec<PathBuf>, &'static [&'static str]) {
+    #[cfg(windows)]
+    {
+        let mut paths = Vec::new();
+        let pf_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+
+        // 1. Microsoft Edge
+        for base in [pf_x86.as_ref(), pf.as_ref(), local.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(
+                base.join("Microsoft")
+                    .join("Edge")
+                    .join("Application")
+                    .join("msedge.exe"),
+            );
+        }
+        // 2. Google Chrome
+        for base in [pf.as_ref(), pf_x86.as_ref(), local.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(
+                base.join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            );
+        }
+        // 3. Chromium
+        for base in [local.as_ref(), pf.as_ref(), pf_x86.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            paths.push(base.join("Chromium").join("Application").join("chrome.exe"));
+        }
+
+        (paths, &["msedge", "chrome", "chromium"])
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut paths = vec![
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let user_apps = home.join("Applications");
+            paths.push(user_apps.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge"));
+            paths.push(user_apps.join("Google Chrome.app/Contents/MacOS/Google Chrome"));
+            paths.push(user_apps.join("Chromium.app/Contents/MacOS/Chromium"));
+        }
+        (paths, &["microsoft-edge", "google-chrome", "chromium"])
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        (
+            Vec::new(),
+            &[
+                "microsoft-edge",
+                "microsoft-edge-stable",
+                "google-chrome",
+                "google-chrome-stable",
+                "chromium",
+                "chromium-browser",
+            ],
+        )
+    }
+}
+
+fn spawn_browser_command(launch: &BrowserLaunchCommand) -> std::io::Result<()> {
+    Command::new(&launch.program)
+        .args(&launch.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+fn open_dashboard_best_effort(url: &str, force_browser: bool) {
+    let launch = resolve_browser_launch(url, force_browser);
+    if spawn_browser_command(&launch).is_err() && launch.app_window {
+        let fallback = default_browser_launch(url);
+        let _ = spawn_browser_command(&fallback);
     }
 }
 
@@ -236,21 +402,23 @@ async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> s
 
     match (req.method, req.path) {
         ("GET", "/") | ("GET", "/index.html") => {
+            let html = render_dashboard_html();
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                DASHBOARD_HTML.as_bytes(),
+                html.as_bytes(),
                 false,
             )
             .await?;
         }
         ("HEAD", "/") | ("HEAD", "/index.html") => {
+            let html = render_dashboard_html();
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
-                DASHBOARD_HTML.as_bytes(),
+                html.as_bytes(),
                 true,
             )
             .await?;
@@ -800,5 +968,84 @@ mod tests {
         let mut resp = Vec::new();
         stream.read_to_end(&mut resp).await.unwrap();
         String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    #[test]
+    fn app_window_browser_resolution_prefers_edge_then_chrome_then_chromium() {
+        let url = "http://127.0.0.1:4747";
+        let edge = PathBuf::from("/opt/browsers/msedge");
+        let chrome = PathBuf::from("/opt/browsers/chrome");
+        let chromium = PathBuf::from("/opt/browsers/chromium");
+        let paths = vec![edge.clone(), chrome.clone(), chromium.clone()];
+
+        // 1. Edge preferred when all candidates exist.
+        let picked = resolve_app_window_browser_from(
+            url,
+            &paths,
+            &["msedge", "chrome", "chromium"],
+            |p| p == edge || p == chrome || p == chromium,
+            |_| None,
+        )
+        .unwrap();
+        assert!(picked.app_window);
+        assert_eq!(picked.program, edge);
+        assert_eq!(picked.args, vec!["--app=http://127.0.0.1:4747"]);
+
+        // 2. Falls through to Chrome when Edge is missing.
+        let picked_chrome = resolve_app_window_browser_from(
+            url,
+            &paths,
+            &["msedge", "chrome", "chromium"],
+            |p| p == chrome || p == chromium,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(picked_chrome.program, chrome);
+        assert_eq!(picked_chrome.args, vec!["--app=http://127.0.0.1:4747"]);
+
+        // 3. Falls through to PATH lookup when explicit paths do not exist.
+        let picked_path = resolve_app_window_browser_from(
+            url,
+            &paths,
+            &["microsoft-edge", "google-chrome", "chromium"],
+            |_| false,
+            |bin| {
+                if bin == "chromium" {
+                    Some(PathBuf::from("/usr/bin/chromium"))
+                } else {
+                    None
+                }
+            },
+        )
+        .unwrap();
+        assert!(picked_path.app_window);
+        assert_eq!(picked_path.program, PathBuf::from("/usr/bin/chromium"));
+        assert_eq!(picked_path.args, vec!["--app=http://127.0.0.1:4747"]);
+
+        // 4. Returns None when no Chromium-family browser is found (caller falls back to OS default).
+        let none = resolve_app_window_browser_from(
+            url,
+            &paths,
+            &["msedge", "chrome", "chromium"],
+            |_| false,
+            |_| None,
+        );
+        assert!(none.is_none());
+    }
+
+    #[test]
+    fn force_browser_flag_selects_default_browser_tab() {
+        let url = "http://127.0.0.1:4747";
+        let forced = resolve_browser_launch(url, true);
+        assert!(!forced.app_window);
+        assert_eq!(forced, default_browser_launch(url));
+        assert!(forced.args.iter().any(|a| a == url));
+    }
+
+    #[test]
+    fn dashboard_html_embeds_package_version() {
+        let html = render_dashboard_html();
+        assert!(html.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!html.contains("__FASTLSP_VERSION__"));
     }
 }

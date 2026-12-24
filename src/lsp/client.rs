@@ -26,6 +26,18 @@ use crate::lsp::uri::normalize_uri;
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
 pub const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bounded wait for LSP `shutdown` RPC response during teardown.
+pub const LSP_SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounded wait for writing LSP `exit` notification during teardown.
+pub const LSP_EXIT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bounded wait for graceful child exit after `exit` notification before forced kill.
+pub const LSP_GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// Bounded wait after forced termination to reap the child process cleanly.
+pub const LSP_FORCE_KILL_WAIT: Duration = Duration::from_millis(500);
+
 /// Standard LSP JSON-RPC error code: document content modified while request was in flight.
 pub const LSP_ERR_CONTENT_MODIFIED: i64 = -32801;
 
@@ -360,6 +372,13 @@ impl LspClient {
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        #[cfg(unix)]
+        {
+            // Run each language server in its own process group so descendant workers
+            // (e.g. tsserver, proc-macro-srv) are torn down cleanly on shutdown/eviction.
+            cmd.process_group(0);
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -788,18 +807,53 @@ impl LspClient {
     }
 
     /// Gracefully shuts down the child language server (`shutdown` + `exit`), falling
-    /// back to process termination if it does not exit promptly.
+    /// back to forced process-tree / process-group termination if it does not exit promptly.
     pub async fn shutdown(&self) {
         let _ = timeout(
-            Duration::from_secs(2),
+            LSP_SHUTDOWN_REQUEST_TIMEOUT,
             self.send_request_once("shutdown", Value::Null),
         )
         .await;
-        let _ = self.notify("exit", Value::Null).await;
+        let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, self.notify("exit", Value::Null)).await;
+
         let mut child = self.child.lock().await;
-        let _ = timeout(Duration::from_secs(1), child.wait()).await;
-        let _ = child.kill().await;
+        terminate_child_with_bounds(&mut child, self.child_pid).await;
     }
+}
+
+/// Waits briefly for `child` to exit cleanly, then escalates to process-tree (Windows)
+/// or process-group (Unix) termination and reaps the child so no zombies remain.
+pub async fn terminate_child_with_bounds(child: &mut Child, pid: Option<u32>) {
+    if matches!(
+        timeout(LSP_GRACEFUL_EXIT_WAIT, child.wait()).await,
+        Ok(Ok(_))
+    ) {
+        #[cfg(unix)]
+        if let Some(p) = pid {
+            crate::ipc::unix::terminate_process_group(p);
+        }
+        return;
+    }
+
+    #[cfg(windows)]
+    if let Some(p) = pid {
+        crate::ipc::windows::terminate_process_tree(p);
+    }
+
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        crate::ipc::unix::terminate_process_group(p);
+        if matches!(
+            timeout(Duration::from_millis(300), child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+        crate::ipc::unix::force_kill_process_group(p);
+    }
+
+    let _ = child.kill().await;
+    let _ = timeout(LSP_FORCE_KILL_WAIT, child.wait()).await;
 }
 
 async fn dispatch_incoming_message(
@@ -1010,5 +1064,42 @@ mod tests {
         let rs_opts = default_initialization_options(Language::Rust);
         let rs_excludes = rs_opts["files"]["excludeDirs"].as_array().unwrap();
         assert!(rs_excludes.iter().any(|v| v == "target"));
+    }
+
+    #[tokio::test]
+    async fn terminate_child_with_bounds_forces_clean_reap_on_long_running_child() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ]);
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c.process_group(0);
+            c
+        };
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn().expect("spawn test child");
+        let pid = child.id();
+        terminate_child_with_bounds(&mut child, pid).await;
+
+        // After bounded teardown, child must already be reaped with an exit status.
+        assert!(
+            child.try_wait().expect("try_wait").is_some(),
+            "expected child process to be terminated and reaped"
+        );
     }
 }

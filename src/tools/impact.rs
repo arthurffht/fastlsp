@@ -9,7 +9,9 @@ use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
 use crate::lsp::fuzzy::locate_symbol_1based;
 use crate::lsp::uri::uri_to_path;
-use crate::tools::{format_uri_display, read_line_snippet, ToolBackend};
+use crate::tools::{
+    confine_to_current_workspace, format_uri_display, read_line_snippet, ToolBackend,
+};
 
 /// Hard cap on returned reference/call sites to keep output compact and deterministic.
 pub const MAX_IMPACT_REFERENCES: usize = 30;
@@ -57,7 +59,7 @@ pub async fn execute_impact(
     symbol: &str,
     line_hint: Option<u32>,
 ) -> Result<ImpactSummary> {
-    let abs = fs::canonicalize(file)?;
+    let (abs, workspace_root) = confine_to_current_workspace(file)?;
     let content = fs::read_to_string(&abs)?;
     let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
         FastLspError::Protocol(format!("symbol '{symbol}' not found in {}", abs.display()))
@@ -68,6 +70,7 @@ pub async fn execute_impact(
             "lsp/impact",
             json!({
                 "file": abs.display().to_string(),
+                "workspace_root": workspace_root.display().to_string(),
                 "symbol": symbol,
                 "line_hint": located.line + 1
             }),

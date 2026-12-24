@@ -136,12 +136,21 @@ impl Drop for StartupLock {
 
 /// Sends `SIGTERM` to a child process group (negative PID) for clean descendant teardown.
 pub fn terminate_process_group(pid: u32) {
+    signal_process_group(pid, libc::SIGTERM);
+}
+
+/// Sends `SIGKILL` to a child process group (negative PID) when graceful termination times out.
+pub fn force_kill_process_group(pid: u32) {
+    signal_process_group(pid, libc::SIGKILL);
+}
+
+fn signal_process_group(pid: u32, sig: i32) {
     if let Ok(pgid) = i32::try_from(pid) {
         if pgid > 0 {
-            // SAFETY: Sends `SIGTERM` to process group `-pgid` and falls back to `pgid`.
+            // SAFETY: Sends `sig` to process group `-pgid` and falls back to `pgid`.
             unsafe {
-                if libc::kill(-pgid, libc::SIGTERM) != 0 {
-                    libc::kill(pgid, libc::SIGTERM);
+                if libc::kill(-pgid, sig) != 0 {
+                    libc::kill(pgid, sig);
                 }
             }
         }

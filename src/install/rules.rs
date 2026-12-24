@@ -34,6 +34,14 @@ pub enum RulesAction {
     Unchanged,
 }
 
+/// Detailed outcome of a rules file update, including an optional unified diff preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulesUpdate {
+    pub action: RulesAction,
+    pub backup: Option<PathBuf>,
+    pub diff: Option<String>,
+}
+
 /// Injects or updates the reversible `fastlsp` rules block inside `existing`.
 pub fn inject_rules_block(existing: &str) -> (String, bool) {
     let block = managed_rules_block();
@@ -87,17 +95,17 @@ pub fn remove_rules_block(existing: &str) -> (String, bool) {
 
 /// Applies rules block injection or removal on disk, creating `<file>.fastlsp.bak`
 /// before modifying any existing file (unless `dry_run` is true).
-pub fn apply_rules_file(
-    path: &Path,
-    uninstall: bool,
-    dry_run: bool,
-) -> Result<(RulesAction, Option<PathBuf>)> {
+pub fn apply_rules_file(path: &Path, uninstall: bool, dry_run: bool) -> Result<RulesUpdate> {
     let existed = path.is_file();
     let original = if existed {
         fs::read_to_string(path)?
     } else {
         if uninstall {
-            return Ok((RulesAction::Unchanged, None));
+            return Ok(RulesUpdate {
+                action: RulesAction::Unchanged,
+                backup: None,
+                diff: None,
+            });
         }
         String::new()
     };
@@ -109,7 +117,11 @@ pub fn apply_rules_file(
     };
 
     if !changed {
-        return Ok((RulesAction::Unchanged, None));
+        return Ok(RulesUpdate {
+            action: RulesAction::Unchanged,
+            backup: None,
+            diff: None,
+        });
     }
 
     let action = if uninstall {
@@ -126,8 +138,16 @@ pub fn apply_rules_file(
         None
     };
 
+    let diff = Some(crate::install::render_unified_diff(
+        path, existed, &original, &updated,
+    ));
+
     if dry_run {
-        return Ok((action, planned_backup));
+        return Ok(RulesUpdate {
+            action,
+            backup: planned_backup,
+            diff,
+        });
     }
 
     if let Some(parent) = path.parent() {
@@ -141,7 +161,11 @@ pub fn apply_rules_file(
     }
 
     fs::write(path, updated)?;
-    Ok((action, planned_backup))
+    Ok(RulesUpdate {
+        action,
+        backup: planned_backup,
+        diff,
+    })
 }
 
 #[cfg(test)]

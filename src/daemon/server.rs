@@ -14,7 +14,10 @@ use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::daemon::registry::{
     default_global_config_path, load_global_config, parse_repo_config, resolve_server, RepoConfig,
 };
-use crate::daemon::root::{resolve_workspace, GitHeadWatcher, WorkspaceKey};
+use crate::daemon::root::{
+    confine_path_to_workspace, is_path_within_root, resolve_workspace, resolve_workspace_root,
+    GitHeadWatcher, WorkspaceKey,
+};
 use crate::daemon::sync::{DocumentSyncState, SyncAction, WorkspaceWatcher};
 use crate::error::{FastLspError, Result};
 use crate::ipc::{
@@ -27,14 +30,46 @@ use crate::lsp::encoding::Position;
 use crate::lsp::fuzzy::locate_symbol_1based;
 use crate::lsp::uri::path_to_uri;
 
+/// Environment variable overriding the idle eviction and daemon shutdown timeout in seconds.
+pub const IDLE_TIMEOUT_ENV_VAR: &str = "FASTLSP_IDLE_TIMEOUT_SECS";
+
+/// Default idle timeout in seconds (15 minutes).
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+
+/// Minimum allowed idle timeout in seconds (prevents thrashing active LSP servers).
+pub const MIN_IDLE_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum allowed idle timeout in seconds (24 hours).
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// Default maximum number of concurrently warm `(manifest_root, language)` sessions.
 pub const DEFAULT_MAX_WORKSPACES: usize = 3;
 
 /// Default idle timeout before evicting inactive workspaces and shutting down the daemon.
-pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
 
 /// Default per-child language server RSS watchdog threshold (2 GiB).
 pub const DEFAULT_MAX_CHILD_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Parses and clamps an optional `FASTLSP_IDLE_TIMEOUT_SECS` value into a safe `Duration`.
+///
+/// Missing, empty, or invalid values fall back to `DEFAULT_IDLE_TTL` (900s).
+/// Valid integers are clamped to `[MIN_IDLE_TIMEOUT_SECS, MAX_IDLE_TIMEOUT_SECS]`.
+pub fn parse_idle_timeout_secs(raw: Option<&str>) -> Duration {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_IDLE_TTL;
+    };
+    match trimmed.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs.clamp(MIN_IDLE_TIMEOUT_SECS, MAX_IDLE_TIMEOUT_SECS)),
+        Err(_) => DEFAULT_IDLE_TTL,
+    }
+}
+
+/// Reads `FASTLSP_IDLE_TIMEOUT_SECS` from the process environment with clamping and default fallback.
+pub fn resolve_idle_timeout_from_env() -> Duration {
+    let raw = std::env::var(IDLE_TIMEOUT_ENV_VAR).ok();
+    parse_idle_timeout_secs(raw.as_deref())
+}
 
 /// Runtime configuration for the persistent `fastlsp` daemon.
 #[derive(Debug, Clone)]
@@ -49,7 +84,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             max_workspaces: DEFAULT_MAX_WORKSPACES,
-            idle_ttl: DEFAULT_IDLE_TTL,
+            idle_ttl: resolve_idle_timeout_from_env(),
             max_child_rss_bytes: DEFAULT_MAX_CHILD_RSS_BYTES,
             log_dir: default_log_dir(),
         }
@@ -223,14 +258,7 @@ impl DaemonState {
         };
 
         for client in clients {
-            let pid = client.child_pid();
             client.shutdown().await;
-            #[cfg(unix)]
-            if let Some(p) = pid {
-                crate::ipc::unix::terminate_process_group(p);
-            }
-            #[cfg(not(unix))]
-            let _ = pid;
         }
     }
 
@@ -300,13 +328,23 @@ impl DaemonState {
         }
     }
 
-    /// Ensures a language server session is warm for `file_path`, synchronizes disk edits
-    /// and watched file events, and returns `(client, canonical_uri, file_content)`.
+    /// Ensures a language server session is warm for `file_path`, enforces strict
+    /// workspace path confinement, synchronizes disk edits and watched file events,
+    /// and returns `(client, canonical_uri, file_content)`.
     async fn ensure_synced_file(
         &self,
         file_path: &Path,
+        workspace_root: Option<&Path>,
     ) -> Result<(Arc<LspClient>, String, String)> {
-        let key = resolve_workspace(file_path)?;
+        let canonical_file = confine_daemon_file_path(file_path, workspace_root)?;
+        let key = resolve_workspace(&canonical_file)?;
+        if !is_path_within_root(&canonical_file, &key.manifest_root) {
+            return Err(FastLspError::SecurityPolicy(format!(
+                "path '{}' resolves outside resolved workspace manifest root '{}'",
+                file_path.display(),
+                key.manifest_root.display()
+            )));
+        }
         let mut evicted_client: Option<Arc<LspClient>> = None;
 
         let (client, sync_action, watched_events) = {
@@ -411,7 +449,7 @@ impl DaemonState {
                 })
                 .unwrap_or_default();
 
-            let action = session.sync.diff_file(file_path, key.language)?;
+            let action = session.sync.diff_file(&canonical_file, key.language)?;
             (Arc::clone(&session.client), action, watched)
         };
 
@@ -425,7 +463,6 @@ impl DaemonState {
             let _ = client.did_change_watched_files(&watched_events).await;
         }
 
-        let canonical_file = fs::canonicalize(file_path)?;
         let content = fs::read_to_string(&canonical_file)?;
         let uri = match sync_action {
             SyncAction::Open {
@@ -505,12 +542,15 @@ impl DaemonState {
 
     async fn rpc_check(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
+        let workspace_root = optional_path_param(params, "workspace_root");
         let workspace_wide = params
             .get("workspace_wide")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let path = PathBuf::from(file);
-        let (client, uri, _content) = self.ensure_synced_file(&path).await?;
+        let (client, uri, _content) = self
+            .ensure_synced_file(&path, workspace_root.as_deref())
+            .await?;
 
         // Hybrid push + pull: try LSP 3.17 pull diagnostics first; fall back smoothly to push store.
         if client.pull_diagnostics(&uri).await.is_err() {
@@ -533,6 +573,7 @@ impl DaemonState {
 
     async fn rpc_impact(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
+        let workspace_root = optional_path_param(params, "workspace_root");
         let symbol = required_str_param(params, "symbol")?;
         let line_hint = params
             .get("line_hint")
@@ -541,7 +582,9 @@ impl DaemonState {
             .map(|v| v as u32);
         let path = PathBuf::from(file);
 
-        let (client, uri, content) = self.ensure_synced_file(&path).await?;
+        let (client, uri, content) = self
+            .ensure_synced_file(&path, workspace_root.as_deref())
+            .await?;
         let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
             FastLspError::Protocol(format!("symbol '{symbol}' not found in {file}"))
         })?;
@@ -561,6 +604,7 @@ impl DaemonState {
 
     async fn rpc_context(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
+        let workspace_root = optional_path_param(params, "workspace_root");
         let symbol = required_str_param(params, "symbol")?;
         let line_hint = params
             .get("line_hint")
@@ -569,7 +613,9 @@ impl DaemonState {
             .map(|v| v as u32);
         let path = PathBuf::from(file);
 
-        let (client, uri, content) = self.ensure_synced_file(&path).await?;
+        let (client, uri, content) = self
+            .ensure_synced_file(&path, workspace_root.as_deref())
+            .await?;
         let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
             FastLspError::Protocol(format!("symbol '{symbol}' not found in {file}"))
         })?;
@@ -591,9 +637,12 @@ impl DaemonState {
 
     async fn rpc_outline(&self, params: &Value) -> Result<Value> {
         let file = required_str_param(params, "file")?;
+        let workspace_root = optional_path_param(params, "workspace_root");
         let path = PathBuf::from(file);
 
-        let (client, uri, _content) = self.ensure_synced_file(&path).await?;
+        let (client, uri, _content) = self
+            .ensure_synced_file(&path, workspace_root.as_deref())
+            .await?;
         let symbols = client.document_symbol(&uri).await?;
         let normalized = path_to_uri(&fs::canonicalize(&path)?).unwrap_or(uri);
         Ok(json!({
@@ -601,6 +650,43 @@ impl DaemonState {
             "symbols": symbols
         }))
     }
+}
+
+fn optional_path_param(params: &Value, field: &str) -> Option<PathBuf> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Validates and canonicalizes a daemon RPC file path, confining it against either the
+/// caller-supplied `workspace_root` or the workspace enclosing the path's apparent parent.
+pub fn confine_daemon_file_path(
+    file_path: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(root) = workspace_root {
+        return confine_path_to_workspace(file_path, root);
+    }
+
+    if file_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(FastLspError::SecurityPolicy(format!(
+            "path '{}' contains parent-directory traversal outside a declared workspace root",
+            file_path.display()
+        )));
+    }
+
+    if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(apparent_root) = resolve_workspace_root(parent) {
+            return confine_path_to_workspace(file_path, &apparent_root);
+        }
+    }
+
+    Ok(fs::canonicalize(file_path)?)
 }
 
 fn load_repo_config_if_present(
@@ -989,5 +1075,68 @@ mod tests {
         let expired = lru.evict_idle(t2, DEFAULT_IDLE_TTL);
         assert_eq!(expired, vec!["old-ws"]);
         assert_eq!(lru.len(), 1);
+    }
+
+    #[test]
+    fn idle_timeout_env_parsing_defaults_and_clamps() {
+        assert_eq!(parse_idle_timeout_secs(None), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("")), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("   ")), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("invalid")), DEFAULT_IDLE_TTL);
+        assert_eq!(parse_idle_timeout_secs(Some("-50")), DEFAULT_IDLE_TTL);
+
+        // Clamps below minimum to MIN_IDLE_TIMEOUT_SECS (30s)
+        assert_eq!(
+            parse_idle_timeout_secs(Some("0")),
+            Duration::from_secs(MIN_IDLE_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            parse_idle_timeout_secs(Some("5")),
+            Duration::from_secs(MIN_IDLE_TIMEOUT_SECS)
+        );
+
+        // Accepts in-range values verbatim
+        assert_eq!(
+            parse_idle_timeout_secs(Some("120")),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            parse_idle_timeout_secs(Some(" 600 ")),
+            Duration::from_secs(600)
+        );
+
+        // Clamps above maximum to MAX_IDLE_TIMEOUT_SECS (86400s)
+        assert_eq!(
+            parse_idle_timeout_secs(Some("9999999")),
+            Duration::from_secs(MAX_IDLE_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn daemon_file_confinement_rejects_traversal_and_outside_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let valid = ws.join("src").join("main.rs");
+        fs::write(&valid, "fn main() {}").unwrap();
+        let secret = outside.join("secret.rs");
+        fs::write(&secret, "fn secret() {}").unwrap();
+
+        let confined = confine_daemon_file_path(&valid, Some(&ws)).unwrap();
+        assert_eq!(confined, fs::canonicalize(&valid).unwrap());
+
+        let err_out = confine_daemon_file_path(&secret, Some(&ws)).unwrap_err();
+        assert!(matches!(err_out, FastLspError::SecurityPolicy(_)));
+
+        let err_rel =
+            confine_daemon_file_path(Path::new("../../etc/passwd"), Some(&ws)).unwrap_err();
+        assert!(matches!(err_rel, FastLspError::SecurityPolicy(_)));
+
+        let err_no_root =
+            confine_daemon_file_path(Path::new("../outside/secret.rs"), None).unwrap_err();
+        assert!(matches!(err_no_root, FastLspError::SecurityPolicy(_)));
     }
 }
