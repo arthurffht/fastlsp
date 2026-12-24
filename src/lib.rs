@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod stats;
 pub mod tools;
 pub mod ui;
+pub mod update;
 
 /// Wire protocol version between the CLI/MCP shim and the persistent daemon.
 pub const PROTOCOL_VERSION: u32 = 1;

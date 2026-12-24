@@ -47,6 +47,16 @@ fastlsp install --dry-run    # preview client config changes before writing
 fastlsp install              # apply setup with reversible .fastlsp.bak backups
 ```
 
+Keep it current, or stop the background daemon:
+
+```bash
+fastlsp update --check       # report whether a newer release is available
+fastlsp update               # install it, SHA-256 verified (Homebrew: brew upgrade arthurffht/tap/fastlsp)
+fastlsp stop                 # same as fastlsp daemon --stop
+```
+
+`doctor` and `ui` also look for a new release at most once a day. Set `FASTLSP_NO_UPDATE_CHECK=1` to turn that off.
+
 ## Benchmarks
 
 ### Whole-Task Benchmark (10-Cycle Agent Loop)

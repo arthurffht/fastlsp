@@ -11,7 +11,8 @@ use crate::daemon::registry::{
     default_global_config_path, detect_installed_servers, ServerDetection,
 };
 use crate::daemon::server::{
-    query_daemon_status_if_running, run_foreground_daemon, send_daemon_request, DaemonConfig,
+    query_daemon_status_if_running, run_foreground_daemon, send_daemon_request,
+    stop_daemon_if_running, DaemonConfig,
 };
 use crate::error::Result;
 use crate::install::{
@@ -30,6 +31,7 @@ use crate::tools::impact::{execute_impact, format_impact_text};
 use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::ToolBackend;
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
+use crate::update::{is_newer, passive_latest_version, run_update};
 
 /// Persistent, sub-50ms polyglot LSP daemon and MCP server.
 #[derive(Debug, Parser)]
@@ -46,6 +48,9 @@ pub enum Commands {
 
     /// Manage the persistent background LSP daemon.
     Daemon(DaemonArgs),
+
+    /// Stop the background daemon (same as `daemon --stop`).
+    Stop(StopArgs),
 
     /// Retrieve prioritized diagnostics for a file or directory (capped to top 20).
     Check(CheckArgs),
@@ -76,6 +81,9 @@ pub enum Commands {
 
     /// Serve the embedded 127.0.0.1 local web dashboard.
     Ui(UiArgs),
+
+    /// Update fastlsp to the latest release, verified with SHA-256.
+    Update(UpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -95,6 +103,20 @@ pub struct DaemonArgs {
     /// Output status as JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    /// Output the result as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Only report whether an update is available, without changing anything.
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -259,6 +281,7 @@ pub async fn run() -> Result<()> {
     match cli.command {
         Commands::Mcp => run_mcp_stdio().await,
         Commands::Daemon(args) => handle_daemon(args).await,
+        Commands::Stop(args) => handle_stop(args.json).await,
         Commands::Doctor(args) => handle_doctor(args).await,
         Commands::Check(args) => handle_check(args).await,
         Commands::Impact(args) => handle_impact(args).await,
@@ -269,7 +292,25 @@ pub async fn run() -> Result<()> {
         Commands::Install(args) => handle_install(args),
         Commands::Stats(args) => handle_stats(args),
         Commands::Ui(args) => run_ui_server(args.port, args.no_open, args.browser).await,
+        Commands::Update(args) => run_update(args.check).await,
     }
+}
+
+async fn handle_stop(json: bool) -> Result<()> {
+    let stopped = stop_daemon_if_running().await;
+    if json {
+        let report = if stopped {
+            json!({ "stopped": true })
+        } else {
+            json!({ "stopped": false, "running": false })
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if stopped {
+        println!("fastlsp daemon stopped.");
+    } else {
+        println!("fastlsp daemon is not running.");
+    }
+    Ok(())
 }
 
 async fn handle_daemon(args: DaemonArgs) -> Result<()> {
@@ -278,31 +319,7 @@ async fn handle_daemon(args: DaemonArgs) -> Result<()> {
     }
 
     if args.stop {
-        match send_daemon_request("daemon/shutdown", json!({}), false).await {
-            Ok(_) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({ "stopped": true }))?
-                    );
-                } else {
-                    println!("fastlsp daemon stopped.");
-                }
-            }
-            Err(_) => {
-                if args.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(
-                            &json!({ "stopped": false, "running": false })
-                        )?
-                    );
-                } else {
-                    println!("fastlsp daemon is not running.");
-                }
-            }
-        }
-        return Ok(());
+        return handle_stop(args.json).await;
     }
 
     if args.status {
@@ -407,6 +424,12 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
                 "  [MISSING] {:<28} ({:<21}) -> binary '{}' not found",
                 srv.preset_id, langs, srv.binary_name
             );
+        }
+    }
+
+    if let Some(latest) = passive_latest_version().await {
+        if is_newer(&latest, crate::BINARY_VERSION) {
+            println!("\nUpdate available: v{latest} (run 'fastlsp update')");
         }
     }
 
@@ -640,6 +663,33 @@ mod tests {
             }
             _ => panic!("expected Ui subcommand"),
         }
+    }
+
+    #[test]
+    fn parses_update_and_stop_subcommands() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+
+        assert!(matches!(
+            parse(&["fastlsp", "update"]),
+            Ok(Commands::Update(UpdateArgs { check: false }))
+        ));
+        assert!(matches!(
+            parse(&["fastlsp", "update", "--check"]),
+            Ok(Commands::Update(UpdateArgs { check: true }))
+        ));
+        assert!(matches!(
+            parse(&["fastlsp", "stop"]),
+            Ok(Commands::Stop(StopArgs { json: false }))
+        ));
+        assert!(matches!(
+            parse(&["fastlsp", "stop", "--json"]),
+            Ok(Commands::Stop(StopArgs { json: true }))
+        ));
+        assert!(matches!(
+            parse(&["fastlsp", "daemon", "--stop"]),
+            Ok(Commands::Daemon(DaemonArgs { stop: true, .. }))
+        ));
+        assert!(parse(&["fastlsp", "update", "--force"]).is_err());
     }
 
     #[test]

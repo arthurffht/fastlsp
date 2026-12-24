@@ -23,6 +23,7 @@ code { font-size: 12px; color: var(--text); }
 header { display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 10px 0; flex-wrap: wrap; }
 header svg { width: 28px; height: 28px; flex: none; }
 h1 { font-size: 15px; font-weight: 600; }
+.update { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 1px 8px; }
 .daemon { margin-left: auto; display: flex; align-items: center; gap: 7px; color: var(--muted); }
 .dot { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--muted); flex: none; }
 .dot.on { background: var(--accent); border-color: var(--accent); }
@@ -86,6 +87,7 @@ dialog div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16p
     <svg viewBox="0 0 64 64" role="img" aria-label="fastlsp"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>
     <h1>fastlsp</h1>
     <span class="muted">local dashboard · 127.0.0.1</span>
+    <span class="update" id="update" hidden></span>
     <span class="daemon"><i class="dot" id="dot"></i><span id="daemon">connecting</span></span>
     <button id="copy" disabled>Copy shareable summary</button>
     <button id="reset" disabled>Reset</button>
@@ -259,6 +261,8 @@ dialog div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16p
     }
     draw("servers", "Installed: " + (ids(true) || "none found, run <code>fastlsp doctor</code>") + (ids(false) ? '<br>Not found: <span class="muted">' + ids(false).replace(/<\/?code>/g, "") + "</span>" : ""));
     $("sync").textContent = "v" + st.binary_version;
+    $("update").hidden = !st.update_available;
+    draw("update", st.update_available ? "v" + esc(st.latest_version) + " available, run <code>fastlsp update</code>" : "");
   }
 
   function get(path) {

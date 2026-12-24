@@ -79,6 +79,7 @@ fn e2e_version_doctor_and_stats_json() {
 
     // 2. `fastlsp doctor` and `fastlsp doctor --json`
     let doc = Command::new(fastlsp_bin())
+        .env("FASTLSP_NO_UPDATE_CHECK", "1")
         .arg("doctor")
         .output()
         .expect("run fastlsp doctor");
@@ -222,6 +223,7 @@ fn e2e_ui_ephemeral_port_api_stats_health_and_clean_exit() {
 
     let mut child = Command::new(fastlsp_bin())
         .env("FASTLSP_STATS_PATH", &stats_path)
+        .env("FASTLSP_NO_UPDATE_CHECK", "1")
         .args(["ui", "--port", "0", "--no-open"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -268,8 +270,37 @@ fn e2e_ui_ephemeral_port_api_stats_health_and_clean_exit() {
     );
     let status_json: Value = serde_json::from_str(&status_body).expect("valid /api/status JSON");
     assert_eq!(status_json["binary_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status_json["update_available"], false);
+    assert!(status_json["latest_version"].is_null());
 
     // 3. Terminate cleanly.
     guard.0.kill().expect("terminate fastlsp ui child");
     let _ = guard.0.wait().expect("reap fastlsp ui child");
+}
+
+#[test]
+fn e2e_stop_matches_daemon_stop() {
+    // Give the child its own IPC endpoint (keyed by user name on Windows and by
+    // runtime directory on Unix) so a developer's running daemon is untouched.
+    let tmp = TempDir::new().expect("create temp dir");
+    let user = format!("fastlsp-e2e-{}", std::process::id());
+    let run = |args: &[&str]| {
+        let out = Command::new(fastlsp_bin())
+            .env("USERNAME", &user)
+            .env("USER", &user)
+            .env("XDG_RUNTIME_DIR", tmp.path())
+            .env("HOME", tmp.path())
+            .args(args)
+            .output()
+            .expect("run fastlsp");
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        String::from_utf8(out.stdout).expect("UTF-8 output")
+    };
+
+    assert_eq!(run(&["stop"]).trim(), "fastlsp daemon is not running.");
+    assert_eq!(run(&["stop"]), run(&["daemon", "--stop"]));
+    assert_eq!(
+        run(&["stop", "--json"]),
+        run(&["daemon", "--stop", "--json"])
+    );
 }

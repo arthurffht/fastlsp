@@ -2,7 +2,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -17,6 +17,7 @@ use crate::daemon::server::query_daemon_status_if_running;
 use crate::error::Result;
 use crate::ipc::{ipc_endpoint_display, process_rss_bytes};
 use crate::stats::{load_default_ledger, reset_default_ledger, StatsLedger};
+use crate::update::{is_newer, passive_latest_version};
 
 /// Default loopback TCP port for `fastlsp ui`.
 pub const DEFAULT_UI_PORT: u16 = 4747;
@@ -25,6 +26,9 @@ const DASHBOARD_HTML_TEMPLATE: &str = include_str!("dashboard.html");
 const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_DETECT_CACHE_TTL: Duration = Duration::from_secs(15);
+/// How often a long-running dashboard rereads the update cache, which itself
+/// contacts GitHub at most once a day.
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Renders the embedded dashboard HTML with the compiled binary version injected.
 pub fn render_dashboard_html() -> String {
@@ -64,19 +68,26 @@ pub struct UiStatusResponse {
     pub ipc_endpoint: String,
     pub active_workspaces: Vec<UiWorkspaceStatus>,
     pub detected_servers: Vec<ServerDetection>,
+    pub update_available: bool,
+    /// Latest known release without the `v` prefix, once a check has succeeded.
+    pub latest_version: Option<String>,
 }
+
+type LatestVersion = Arc<RwLock<Option<String>>>;
 
 struct UiContext {
     cwd: PathBuf,
     port: u16,
+    latest_version: LatestVersion,
     servers_cache: AsyncMutex<Option<(Instant, Vec<ServerDetection>)>>,
 }
 
 impl UiContext {
-    fn new(cwd: PathBuf, port: u16) -> Self {
+    fn new(cwd: PathBuf, port: u16, latest_version: LatestVersion) -> Self {
         Self {
             cwd,
             port,
+            latest_version,
             servers_cache: AsyncMutex::new(None),
         }
     }
@@ -107,6 +118,7 @@ pub struct UiServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     cwd: PathBuf,
+    latest_version: LatestVersion,
 }
 
 impl UiServer {
@@ -121,6 +133,7 @@ impl UiServer {
             listener,
             local_addr,
             cwd,
+            latest_version: LatestVersion::default(),
         })
     }
 
@@ -136,7 +149,11 @@ impl UiServer {
 
     /// Serves incoming HTTP/1.1 requests until `shutdown` transitions to `true`.
     pub async fn serve_until(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-        let ctx = Arc::new(UiContext::new(self.cwd, self.local_addr.port()));
+        let ctx = Arc::new(UiContext::new(
+            self.cwd,
+            self.local_addr.port(),
+            self.latest_version,
+        ));
 
         loop {
             tokio::select! {
@@ -174,6 +191,15 @@ pub async fn run_ui_server(port: u16, no_open: bool, force_browser: bool) -> Res
     if !no_open {
         open_dashboard_best_effort(&url, force_browser);
     }
+
+    let latest_version = Arc::clone(&server.latest_version);
+    tokio::spawn(async move {
+        loop {
+            let latest = passive_latest_version().await;
+            *latest_version.write().unwrap_or_else(|e| e.into_inner()) = latest;
+            tokio::time::sleep(UPDATE_POLL_INTERVAL).await;
+        }
+    });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -505,6 +531,14 @@ async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> s
 async fn build_status_response(ctx: &UiContext) -> UiStatusResponse {
     let daemon = query_daemon_status_if_running().await;
     let detected_servers = ctx.detected_servers().await;
+    let latest_version = ctx
+        .latest_version
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let update_available = latest_version
+        .as_deref()
+        .is_some_and(|latest| is_newer(latest, crate::BINARY_VERSION));
 
     match daemon {
         Some(st) => {
@@ -569,6 +603,8 @@ async fn build_status_response(ctx: &UiContext) -> UiStatusResponse {
                 ipc_endpoint,
                 active_workspaces,
                 detected_servers,
+                update_available,
+                latest_version,
             }
         }
         None => UiStatusResponse {
@@ -582,6 +618,8 @@ async fn build_status_response(ctx: &UiContext) -> UiStatusResponse {
             ipc_endpoint: ipc_endpoint_display(),
             active_workspaces: Vec::new(),
             detected_servers,
+            update_available,
+            latest_version,
         },
     }
 }
@@ -1040,6 +1078,23 @@ mod tests {
         assert!(!forced.app_window);
         assert_eq!(forced, default_browser_launch(url));
         assert!(forced.args.iter().any(|a| a == url));
+    }
+
+    #[tokio::test]
+    async fn status_reports_only_newer_releases_as_updates() {
+        for (latest, available) in [
+            (None, false),
+            (Some(crate::BINARY_VERSION), false),
+            (Some("0.0.1"), false),
+            (Some("999.0.0"), true),
+        ] {
+            let latest = latest.map(str::to_string);
+            let ctx = UiContext::new(PathBuf::from("."), 0, Arc::new(RwLock::new(latest.clone())));
+            let status = serde_json::to_value(build_status_response(&ctx).await).unwrap();
+            assert_eq!(status["update_available"], available);
+            assert_eq!(status["latest_version"], json!(latest));
+        }
+        assert!(render_dashboard_html().contains(r#"id="update" hidden"#));
     }
 
     #[test]

@@ -27,7 +27,14 @@ Each connection starts with a version handshake, and a daemon left over from an 
 
 ## Network
 
-fastlsp sends no telemetry and makes no outbound connections. The language servers it starts are separate programs with their own behavior.
+fastlsp sends no telemetry. It connects only to GitHub, over HTTPS, using the system `curl`:
+
+- `fastlsp update` and `fastlsp update --check` query the latest release. `update` also downloads it, and replaces the binary only if the archive matches its SHA-256 digest in the release's `SHA256SUMS.txt`. The checksum file comes from the same release, so it detects a corrupted or altered download, not a compromised GitHub repository.
+- `fastlsp doctor` and `fastlsp ui` query the latest release at most once every 24 hours. Set `FASTLSP_NO_UPDATE_CHECK=1` to disable this.
+
+These requests carry the fastlsp version as the user agent and nothing about you or your code. `check`, `outline`, `context`, `impact`, `hook` and `mcp` never connect to the network.
+
+The language servers it starts are separate programs with their own behavior.
 
 `fastlsp ui` is the only command that opens a TCP port. It binds to `127.0.0.1`, validates the `Host` header against loopback addresses, rejects cross-site `POST /api/reset` requests, runs until you stop it, and has no authentication. While it runs, other programs on the machine can read the recorded stats, including workspace paths, and reset them. The page loads nothing from other hosts.
 

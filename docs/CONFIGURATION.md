@@ -106,7 +106,7 @@ The daemon starts on the first call. You can also control it directly:
 
 ```bash
 fastlsp daemon --status
-fastlsp daemon --stop
+fastlsp stop             # or: fastlsp daemon --stop
 ```
 
 These limits are built in:
@@ -118,6 +118,14 @@ These limits are built in:
 | Memory per language server process | 2 GiB, then the server is stopped |
 
 The memory limit applies to the process fastlsp starts. Some servers run their work in a further child process, which is not counted.
+
+## Updates
+
+`fastlsp update` downloads the latest GitHub release for your platform, verifies it against `SHA256SUMS.txt`, stops the daemon and replaces the binary. It needs `curl` and `tar`, which Windows, macOS and most Linux distributions include. Restart connected MCP clients afterwards so they load the new version. Homebrew installs are left alone; use `brew upgrade arthurffht/tap/fastlsp`.
+
+On Windows the previous binary stays as `fastlsp.exe.old` until the next time fastlsp starts.
+
+`fastlsp doctor` and `fastlsp ui` check for a new release at most once every 24 hours and mention it if there is one. Set `FASTLSP_NO_UPDATE_CHECK=1` to disable this check. No other command looks for updates.
 
 ## Stats and dashboard
 
@@ -140,5 +148,6 @@ The ledger keeps running totals and the last 50 calls.
 | --- | --- | --- | --- |
 | Ledger | `%LOCALAPPDATA%\fastlsp\stats.json` | `~/Library/Application Support/fastlsp/stats.json` | `$XDG_DATA_HOME/fastlsp/stats.json` or `~/.local/share/fastlsp/stats.json` |
 | Logs | `%LOCALAPPDATA%\fastlsp\logs` | `$XDG_CACHE_HOME/fastlsp/logs` or `~/.cache/fastlsp/logs` | Same as macOS |
+| Update check | `%LOCALAPPDATA%\fastlsp\update-check.json` | `$XDG_CACHE_HOME/fastlsp/update-check.json` or `~/.cache/fastlsp/update-check.json` | Same as macOS |
 
 `FASTLSP_STATS_PATH` overrides the ledger location.

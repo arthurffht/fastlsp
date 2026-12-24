@@ -49,6 +49,9 @@ pub enum FastLspError {
 
     #[error("daemon unavailable: {0}")]
     DaemonUnavailable(String),
+
+    #[error("{0}")]
+    Update(String),
 }
 
 pub type Result<T> = std::result::Result<T, FastLspError>;

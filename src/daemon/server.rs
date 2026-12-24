@@ -936,6 +936,15 @@ pub async fn send_daemon_request(method: &str, params: Value, auto_start: bool) 
     }
 }
 
+/// Asks a running daemon to shut down. Returns `false` when none was running.
+pub async fn stop_daemon_if_running() -> bool {
+    // A daemon of another version shuts itself down on the failed handshake.
+    matches!(
+        send_daemon_request("daemon/shutdown", json!({}), false).await,
+        Ok(_) | Err(FastLspError::VersionSkew { .. })
+    )
+}
+
 /// Queries running daemon status without auto-starting a daemon.
 pub async fn query_daemon_status_if_running() -> Option<Value> {
     send_over_ipc("daemon/status", json!({})).await.ok()
