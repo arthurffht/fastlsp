@@ -1,0 +1,1124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>fastlsp — Zero-Tax Code Intelligence (1.32 MiB Rust LSP Daemon &amp; MCP Server)</title>
+  <meta name="description" content="Sub-50ms polyglot LSP daemon and 4-tool MCP server in one 1.32 MiB Rust binary. 1,047x faster diagnostics, 91.4% fewer context tokens, 268-token MCP schema." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://arthurffht.github.io/fastlsp/" />
+  <meta property="og:title" content="fastlsp — Zero-Tax Code Intelligence" />
+  <meta property="og:description" content="Sub-50ms polyglot LSP daemon &amp; MCP server in one 1.32 MiB Rust binary. 1,047× faster checks, -91.4% context tokens, 268-token MCP schema." />
+  <meta property="og:image" content="https://arthurffht.github.io/fastlsp/og-banner.png" />
+  <meta property="og:image:width" content="1280" />
+  <meta property="og:image:height" content="640" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="fastlsp — Zero-Tax Code Intelligence" />
+  <meta name="twitter:description" content="Sub-50ms polyglot LSP daemon &amp; MCP server in one 1.32 MiB Rust binary. 1,047× faster checks, -91.4% context tokens, 268-token MCP schema." />
+  <meta name="twitter:image" content="https://arthurffht.github.io/fastlsp/og-banner.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0B0D12;
+      --surface: #11151E;
+      --surface-2: #161B26;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #F8FAFC;
+      --text-muted: #94A3B8;
+      --text-dim: #64748B;
+      --accent: #F97316;
+      --accent-soft: #FB923C;
+      --emerald: #10B981;
+      --emerald-soft: #34D399;
+      --red: #F87171;
+      --cyan: #38BDF8;
+      --sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --mono: 'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background:
+        radial-gradient(900px 540px at 18% 0%, rgba(249, 115, 22, 0.10), transparent 65%),
+        radial-gradient(820px 500px at 85% 15%, rgba(16, 185, 129, 0.07), transparent 65%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1140px; margin: 0 auto; padding: 0 24px; }
+
+    /* NAV */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(11, 13, 18, 0.82);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      height: 68px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      font-weight: 800;
+      font-size: 21px;
+      letter-spacing: -0.03em;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: rgba(249, 115, 22, 0.16);
+      border: 1px solid rgba(249, 115, 22, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      font-size: 14.5px;
+      color: var(--text-muted);
+    }
+    .nav-links a:hover { color: var(--text); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 16px;
+      border-radius: 10px;
+      font-size: 14px;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.12s;
+    }
+    .btn:hover { border-color: rgba(249, 115, 22, 0.55); background: var(--surface-2); }
+    .btn-primary {
+      background: linear-gradient(135deg, #F97316, #EA580C);
+      border-color: rgba(251, 146, 60, 0.5);
+      color: #FFFFFF;
+    }
+    .btn-primary:hover { filter: brightness(1.08); border-color: #FDBA74; }
+
+    /* HERO */
+    .hero { padding: 72px 0 56px; }
+    .hero-top { text-align: center; max-width: 820px; margin: 0 auto 44px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(249, 115, 22, 0.12);
+      border: 1px solid rgba(249, 115, 22, 0.34);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--accent-soft);
+      margin-bottom: 22px;
+    }
+    .badge .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--emerald); }
+    h1 {
+      font-size: clamp(40px, 6vw, 68px);
+      font-weight: 800;
+      line-height: 1.05;
+      letter-spacing: -0.045em;
+      margin-bottom: 18px;
+    }
+    h1 span { color: var(--accent-soft); }
+    .hero-sub {
+      font-size: clamp(17px, 2.1vw, 20px);
+      color: var(--text-muted);
+      max-width: 680px;
+      margin: 0 auto 30px;
+    }
+    .hero-stats {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin: 0 auto 36px;
+      max-width: 900px;
+    }
+    .stat-pill {
+      background: rgba(17, 21, 30, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 14px;
+      text-align: center;
+    }
+    .stat-pill .num {
+      font-family: var(--mono);
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+    }
+    .stat-pill.em .num { color: var(--emerald-soft); }
+    .stat-pill.or .num { color: var(--accent-soft); }
+    .stat-pill .lbl { font-size: 13px; color: var(--text-muted); margin-top: 4px; }
+
+    /* INSTALL TABS */
+    .install-box {
+      max-width: 760px;
+      margin: 0 auto 48px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.38);
+    }
+    .install-tabs {
+      display: flex;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+    }
+    .install-tab {
+      padding: 11px 18px;
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-muted);
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .install-tab.active {
+      color: var(--accent-soft);
+      border-bottom-color: var(--accent);
+      background: rgba(249, 115, 22, 0.06);
+    }
+    .install-body {
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .install-code {
+      font-family: var(--mono);
+      font-size: 13.5px;
+      color: #E2E8F0;
+      overflow-x: auto;
+      white-space: pre;
+      line-height: 1.55;
+      text-align: left;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 8px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); color: var(--accent-soft); }
+
+    /* INTERACTIVE SPLIT TERMINAL */
+    .split-wrap {
+      margin-bottom: 48px;
+    }
+    .split-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .split-caption {
+      font-family: var(--mono);
+      font-size: 13.5px;
+      color: var(--text-muted);
+    }
+    .split-caption strong { color: var(--accent-soft); }
+    .split-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+    .term-win {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .term-win.bad { border-color: rgba(248, 113, 113, 0.35); }
+    .term-win.good { border-color: rgba(16, 185, 129, 0.42); }
+    .term-head {
+      height: 40px;
+      padding: 0 16px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .dots { display: flex; gap: 7px; }
+    .dots span { width: 10px; height: 10px; border-radius: 50%; }
+    .dots .r { background: #FF5F56; }
+    .dots .y { background: #FFBD2E; }
+    .dots .g { background: #27C93F; }
+    .term-title { font-family: var(--mono); font-size: 12.5px; color: var(--text-muted); }
+    .term-metric {
+      padding: 14px 18px;
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .tm-time {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 28px;
+      font-weight: 800;
+    }
+    .tm-time.bad { color: var(--red); }
+    .tm-time.good { color: var(--emerald-soft); }
+    .tm-pill {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 8px;
+    }
+    .tm-pill.bad { background: rgba(248, 113, 113, 0.14); color: #FCA5A5; }
+    .tm-pill.good { background: rgba(16, 185, 129, 0.16); color: var(--emerald-soft); }
+    .term-code {
+      padding: 16px 18px;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      min-height: 215px;
+      color: #CBD5E1;
+    }
+    .c-prompt { color: var(--accent-soft); margin-right: 8px; }
+    .c-dim { color: var(--text-dim); }
+    .c-ok { color: var(--emerald-soft); font-weight: 600; }
+    .c-bad { color: var(--red); font-weight: 600; }
+    .c-cyan { color: var(--cyan); }
+
+    /* VIDEO BLOCK */
+    .video-card {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      padding: 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    }
+    .video-card video {
+      width: 100%;
+      border-radius: 12px;
+      display: block;
+      background: #0B0D12;
+    }
+    .video-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 12px;
+      padding: 0 4px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    /* SECTIONS */
+    section { padding: 68px 0; border-top: 1px solid var(--border); }
+    .sec-kicker {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      color: var(--accent-soft);
+      margin-bottom: 10px;
+    }
+    h2 {
+      font-size: clamp(28px, 4vw, 40px);
+      font-weight: 800;
+      letter-spacing: -0.035em;
+      margin-bottom: 14px;
+    }
+    .sec-lead {
+      font-size: 17px;
+      color: var(--text-muted);
+      max-width: 720px;
+      margin-bottom: 34px;
+    }
+
+    /* CARDS GRID */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+    }
+    .card h3 {
+      font-size: 18px;
+      font-weight: 700;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .card code.tool-tag {
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 3px 9px;
+      border-radius: 7px;
+      background: rgba(249, 115, 22, 0.14);
+      color: var(--accent-soft);
+      border: 1px solid rgba(249, 115, 22, 0.3);
+    }
+    .card p { font-size: 14.5px; color: var(--text-muted); }
+
+    /* SCHEMA BUDGET BAR */
+    .budget-card {
+      margin-top: 24px;
+      background: var(--surface);
+      border: 1px solid rgba(16, 185, 129, 0.32);
+      border-radius: 16px;
+      padding: 24px;
+    }
+    .budget-row { margin-top: 14px; }
+    .budget-lbl {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+    .bar-bg { height: 12px; border-radius: 999px; background: rgba(255,255,255,0.06); overflow: hidden; }
+    .bar-fill-fast { width: 1.5%; min-width: 14px; height: 100%; background: var(--emerald); border-radius: 999px; }
+    .bar-fill-bloat { width: 100%; height: 100%; background: linear-gradient(90deg, #EF4444, #F97316); border-radius: 999px; opacity: 0.7; }
+
+    /* TABLES */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      margin-bottom: 22px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+    th {
+      font-family: var(--mono);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      background: var(--surface-2);
+    }
+    tr:last-child td { border-bottom: none; }
+    td.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    td.win { font-family: var(--mono); color: var(--emerald-soft); font-weight: 700; }
+
+    tr.grp td {
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent-soft);
+      background: rgba(249, 115, 22, 0.06);
+      padding: 9px 16px;
+    }
+    .lang-tag {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      margin-right: 6px;
+      border: 1px solid var(--border-strong);
+      color: var(--text-muted);
+      vertical-align: 1px;
+    }
+    .lang-tag.rust { color: #FDBA74; border-color: rgba(249,115,22,0.4); background: rgba(249,115,22,0.10); }
+    .lang-tag.py { color: #7DD3FC; border-color: rgba(56,189,248,0.35); background: rgba(56,189,248,0.08); }
+    .lang-tag.ts { color: #93C5FD; border-color: rgba(96,165,250,0.35); background: rgba(96,165,250,0.08); }
+
+    /* SAVINGS */
+    .savings-grid { display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 22px; align-items: stretch; }
+    .savings-cmds { display: flex; flex-direction: column; gap: 14px; }
+    .cmd-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+    }
+    .cmd-card h3 { font-size: 15.5px; margin-bottom: 6px; }
+    .cmd-card p { font-size: 14px; color: var(--text-muted); }
+    .cmd-card pre {
+      font-family: var(--mono);
+      font-size: 12.8px;
+      color: #E2E8F0;
+      background: #0A0C11;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-top: 10px;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .cmd-card pre .p { color: var(--accent-soft); }
+    .dash {
+      background: linear-gradient(180deg, #12161F, #0D1017);
+      border: 1px solid rgba(249,115,22,0.28);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+      display: flex;
+      flex-direction: column;
+    }
+    .dash-bar {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 11px 16px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono); font-size: 12.5px;
+    }
+    .dash-url { color: var(--text-muted); }
+    .dash-url b { color: var(--text); font-weight: 600; }
+    .dash-pill {
+      margin-left: auto; font-size: 11px; padding: 2px 9px; border-radius: 999px;
+      border: 1px solid rgba(16,185,129,0.4); color: var(--emerald-soft); background: rgba(16,185,129,0.08);
+    }
+    .dash-btn {
+      font-size: 11.5px; padding: 3px 10px; border-radius: 7px;
+      background: var(--accent); color: #0B0D12; font-weight: 700;
+    }
+    .dash-body { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+    .dash-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .dash-kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 11px; padding: 11px 12px; }
+    .dash-kpi .k { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; font-family: var(--mono); }
+    .dash-kpi .v { font-family: var(--mono); font-size: 19px; font-weight: 700; margin-top: 3px; }
+    .dash-kpi.a .v { color: var(--accent-soft); }
+    .dash-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 11px; padding: 12px 14px; }
+    .dash-panel .t { font-size: 12.5px; font-weight: 600; color: var(--text-muted); margin-bottom: 8px; display: flex; justify-content: space-between; }
+    .dash-table { width: 100%; font-family: var(--mono); font-size: 12.5px; }
+    .dash-table th { background: none; padding: 5px 6px; font-size: 10.5px; }
+    .dash-table td { padding: 6px; border-bottom: 1px solid var(--border); }
+    .dash-table td.num, .dash-table th.num { text-align: right; }
+    .dash-foot { font-size: 11.5px; color: var(--text-dim); text-align: center; font-family: var(--mono); }
+    .share-card {
+      font-family: var(--mono); font-size: 12.3px; color: #E2E8F0; line-height: 1.7;
+      background: #0A0C11; border: 1px dashed rgba(249,115,22,0.35); border-radius: 10px; padding: 10px 12px;
+    }
+
+    .repro-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .repro-box pre {
+      font-family: var(--mono);
+      font-size: 13px;
+      color: #E2E8F0;
+      overflow-x: auto;
+    }
+
+    /* FOOTER */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 40px 0 56px;
+      color: var(--text-muted);
+      font-size: 14px;
+    }
+    .foot-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+    .foot-links { display: flex; gap: 22px; flex-wrap: wrap; }
+    .foot-links a:hover { color: var(--text); }
+
+    @media (max-width: 860px) {
+      .nav-links { display: none; }
+      .hero-stats { grid-template-columns: repeat(2, 1fr); }
+      .savings-grid { grid-template-columns: 1fr; }
+      .dash-kpis { grid-template-columns: repeat(2, 1fr); }
+      .split-grid, .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="container nav-inner">
+    <a href="#" class="brand">
+      <div class="brand-icon">
+        <svg width="18" height="18" viewBox="0 0 32 32" fill="none">
+          <path d="M18.5 3L7 17.5H15.5L13.5 29L25 14.5H16.5L18.5 3Z" fill="#F97316"/>
+        </svg>
+      </div>
+      fastlsp
+    </a>
+    <nav class="nav-links">
+      <a href="#tools">4 Tools</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#savings">Stats &amp; Dashboard</a>
+      <a href="#security">Security</a>
+      <a href="#when-not">When NOT to Use</a>
+    </nav>
+    <div style="display:flex;gap:10px;">
+      <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.1.0" target="_blank" rel="noopener">v0.1.0 Releases</a>
+      <a class="btn btn-primary" href="https://github.com/arthurffht/fastlsp" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- HERO -->
+  <section class="hero" style="border-top:none;">
+    <div class="container">
+      <div class="hero-top">
+        <div class="badge"><span class="dot"></span> v0.1.0 LIVE · MIT LICENSE · 6 PREBUILT TARGETS · ZERO TELEMETRY</div>
+        <h1>Zero-Tax <span>Code Intelligence.</span></h1>
+        <p class="hero-sub">
+          A persistent, sub-50ms polyglot LSP daemon and 4-tool MCP server in a single <strong>1.32 MiB</strong> Rust binary. Compiler-accurate diagnostics, symbol outlines, and semantic impact for coding agents and developer workflows—without cold compiler waits or schema bloat.
+        </p>
+
+        <div class="hero-stats">
+          <div class="stat-pill em">
+            <div class="num">1,047×</div>
+            <div class="lbl">Faster diagnostics (ripgrep)</div>
+          </div>
+          <div class="stat-pill em">
+            <div class="num">-91.4%</div>
+            <div class="lbl">Fewer context tokens</div>
+          </div>
+          <div class="stat-pill or">
+            <div class="num">268 tok</div>
+            <div class="lbl">Total MCP schema (4 tools)</div>
+          </div>
+          <div class="stat-pill or">
+            <div class="num">1.32 MiB</div>
+            <div class="lbl">Single static Rust binary</div>
+          </div>
+        </div>
+
+        <!-- INSTALL TABS -->
+        <div class="install-box">
+          <div class="install-tabs" role="tablist">
+            <button class="install-tab active" data-tab="brew">Homebrew</button>
+            <button class="install-tab" data-tab="cargo">Cargo</button>
+            <button class="install-tab" data-tab="releases">GitHub Releases</button>
+            <button class="install-tab" data-tab="sha256">Verify SHA256</button>
+          </div>
+          <div class="install-body">
+            <code class="install-code" id="install-code">brew install arthurffht/tap/fastlsp</code>
+            <button class="copy-btn" id="install-copy">Copy</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- INTERACTIVE SIDE-BY-SIDE WIDGET -->
+      <div class="split-wrap">
+        <div class="split-topbar">
+          <div class="split-caption">Interactive benchmark replay · <strong>BurntSushi/ripgrep @ 496a9db8</strong> · rust-analyzer 1.100.1</div>
+          <button class="btn" id="replay-btn">↻ Replay Benchmark</button>
+        </div>
+        <div class="split-grid">
+          <div class="term-win bad">
+            <div class="term-head">
+              <div class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+              <div class="term-title">Standard CLI / Full File Read</div>
+            </div>
+            <div class="term-metric">
+              <div class="tm-time bad" id="w-left-time">0.00 s</div>
+              <div class="tm-pill bad" id="w-left-pill">cold cargo check</div>
+            </div>
+            <div class="term-code" id="w-left-code"></div>
+          </div>
+
+          <div class="term-win good">
+            <div class="term-head">
+              <div class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+              <div class="term-title">fastlsp v0.1.0 (Warm Daemon)</div>
+            </div>
+            <div class="term-metric">
+              <div class="tm-time good" id="w-right-time">0.0 ms</div>
+              <div class="tm-pill good" id="w-right-pill">1,047× faster</div>
+            </div>
+            <div class="term-code" id="w-right-code"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- EMBEDDED LAUNCH VIDEO -->
+      <div class="video-card">
+        <video controls playsinline preload="metadata" poster="og-banner.png">
+          <source src="fastlsp-demo.mp4" type="video/mp4" />
+          Your browser does not support HTML5 video.
+        </video>
+        <div class="video-meta">
+          <span>1080p 60fps side-by-side demo · Measured on BurntSushi/ripgrep (496a9db8)</span>
+          <span><a href="fastlsp-demo.gif" style="color:var(--accent-soft);text-decoration:underline;">Open lightweight GIF (2.9 MB)</a></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4-TOOL ARCHITECTURE -->
+  <section id="tools">
+    <div class="container">
+      <div class="sec-kicker">Architecture</div>
+      <h2>4 Lean MCP Tools. Zero Schema Bloat.</h2>
+      <p class="sec-lead">
+        Every tool is exposed over newline-delimited JSON-RPC 2.0 stdio (<code>fastlsp mcp</code>) and directly as a CLI subcommand with optional <code>--json</code>. Plus a zero-noise post-edit hook that emits 0 bytes when your code is clean.
+      </p>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3><code class="tool-tag">check</code> Prioritized Diagnostics</h3>
+          <p>Hybrid LSP 3.17 pull + push store ordered <code>Error &gt; Warning &gt; Info &gt; Hint</code>, target file first, capped at top 20. Runs in <strong>3.2 ms</strong> warm IPC or <strong>20.5–23.0 ms</strong> via CLI subprocess.</p>
+        </div>
+        <div class="card">
+          <h3><code class="tool-tag">impact</code> Semantic Call Sites</h3>
+          <p>Resolves exact cross-file LSP references before refactoring using fuzzy identifier + UTF-16 position resolution, deduplicated and capped at 30 call sites with per-file overflow counts.</p>
+        </div>
+        <div class="card">
+          <h3><code class="tool-tag">context</code> Types &amp; Docs</h3>
+          <p>Returns hover type signatures, docstrings, and definition previews for any symbol—without dumping external header or implementation files into context.</p>
+        </div>
+        <div class="card">
+          <h3><code class="tool-tag">outline</code> Compact Symbol Map</h3>
+          <p>Normalizes <code>DocumentSymbol</code> / <code>SymbolInformation</code> into a crisp indented symbol hierarchy with line ranges. Cuts <code>ripgrep/searcher/mod.rs</code> from <strong>10,922</strong> to <strong>939 tokens (-91.4%)</strong>.</p>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:18px;border-color:rgba(249,115,22,0.3);">
+        <h3><code class="tool-tag">fastlsp hook --file &lt;path&gt;</code> Zero-Noise Post-Edit Hook</h3>
+        <p>Emits exactly <strong>0 bytes</strong> to <code>stdout</code> and <code>stderr</code> (exit code <code>0</code>) when the edited file has zero Error-severity diagnostics, is a non-code file, or has no installed language server. Emits a compact <code>[fastlsp]</code> block only on real errors.</p>
+      </div>
+
+      <div class="budget-card">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:10px;">
+          <strong style="font-size:16px;">MCP Context Tax Comparison (<code>tools/list</code> schema payload)</strong>
+          <span style="font-family:var(--mono);font-size:13px;color:var(--emerald-soft);">1,072 bytes · 16.2 ms cold initialize</span>
+        </div>
+        <div class="budget-row">
+          <div class="budget-lbl"><span><strong>fastlsp</strong> (4 tools: check, impact, context, outline)</span><span style="color:var(--emerald-soft);font-weight:700;">~268 tokens</span></div>
+          <div class="bar-bg"><div class="bar-fill-fast"></div></div>
+        </div>
+        <div class="budget-row">
+          <div class="budget-lbl"><span>Typical bloated multi-tool MCP servers (30–80 tools)</span><span style="color:var(--red);">20,000 – 55,000+ tokens</span></div>
+          <div class="bar-bg"><div class="bar-fill-bloat"></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- HONEST BENCHMARKS -->
+  <section id="benchmarks">
+    <div class="container">
+      <div class="sec-kicker">Verified Benchmarks</div>
+      <h2>Real Hardware. Pinned SHAs. Zero Cherry-Picking.</h2>
+      <p class="sec-lead">
+        All numbers below are direct measurements from <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md" style="color:var(--accent-soft);text-decoration:underline;"><code>bench/RESULTS.md</code></a> across three real open-source repositories in three languages. Rust targets were measured on <strong>Windows 11 x64</strong> (Intel Core i7-3770, 15.89 GB RAM, <code>rust-analyzer 1.100.1</code>); Python and TypeScript targets were measured on <strong>Linux x86_64</strong> (Intel Xeon, 8 logical CPUs, 15.63 GB RAM, <code>pyright-langserver</code> and <code>typescript-language-server</code>). All runs use <code>fastlsp 0.1.0</code>.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Benchmark</th>
+              <th>Baseline</th>
+              <th>Warm fastlsp</th>
+              <th>Improvement</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>arthurffht/fastlsp</code> diagnostics (IPC, <code>fastlsp bench</code>)</td>
+              <td class="mono">297.1 ms (cargo check)</td>
+              <td class="mono"><strong>3.2 ms</strong> (median of 3)</td>
+              <td class="win">92.0× faster</td>
+            </tr>
+            <tr>
+              <td><code>arthurffht/fastlsp</code> diagnostics (CLI subprocess)</td>
+              <td class="mono">36,409.3 ms cold / 284.5 ms incr.</td>
+              <td class="mono"><strong>20.48 ms</strong> (p95: 23.51 ms)</td>
+              <td class="win">1,777.4× cold / 13.9× incr.</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag rust">Rust</span> <code>BurntSushi/ripgrep</code> diagnostics (CLI subprocess, Windows x64)</td>
+              <td class="mono">24,131.2 ms cold / 361.86 ms incr.</td>
+              <td class="mono"><strong>23.04 ms</strong> (p95: 23.52 ms)</td>
+              <td class="win">1,047.2× cold / 15.7× incr.</td>
+            </tr>
+            <tr>
+              <td><code>ripgrep</code> outline (<code>searcher/mod.rs</code>) vs full file read</td>
+              <td class="mono">43,685 B (~10,922 tok)</td>
+              <td class="mono"><strong>3,754 B (~939 tok)</strong> in 27.50 ms</td>
+              <td class="win">-91.4% tokens</td>
+            </tr>
+            <tr>
+              <td><code>fastlsp</code> outline (<code>src/cli.rs</code>) vs full file read</td>
+              <td class="mono">15,420 B (~3,855 tok)</td>
+              <td class="mono"><strong>2,233 B (~559 tok)</strong> in 26.67 ms</td>
+              <td class="win">-85.5% tokens</td>
+            </tr>
+            <tr>
+              <td><code>fastlsp</code> impact (<code>FastLspError</code>) vs <code>git grep</code></td>
+              <td class="mono">11,334 B (~2,834 tok)</td>
+              <td class="mono"><strong>2,874 B (~719 tok)</strong> in 38.04 ms</td>
+              <td class="win">-74.6% tokens</td>
+            </tr>
+            <tr>
+              <td><code>ripgrep</code> impact (<code>Searcher</code>) vs <code>git grep</code></td>
+              <td class="mono">9,062 B (~2,266 tok)</td>
+              <td class="mono"><strong>5,770 B (~1,443 tok)</strong> in 46.44 ms</td>
+              <td class="win">-36.3% tokens</td>
+            </tr>
+            <tr class="grp"><td colspan="4">Python · <code>fastapi/fastapi @ 7cc661ea2f63</code> · Linux x86_64 · <code>pyright-langserver</code></td></tr>
+            <tr>
+              <td><span class="lang-tag py">Python</span> <code>fastapi</code> diagnostics (CLI subprocess, 5-run median)</td>
+              <td class="mono">9,207.19 ms cold <code>pyright</code></td>
+              <td class="mono"><strong>2.32 ms</strong> (p95: 2.90 ms)</td>
+              <td class="win">3,971.4× faster</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag py">Python</span> <code>fastapi</code> outline (<code>fastapi/applications.py</code>) vs full file read</td>
+              <td class="mono">199,134 B (~49,770 tok)</td>
+              <td class="mono"><strong>15,113 B (~3,779 tok)</strong> in 8.11 ms</td>
+              <td class="win">-92.4% tokens</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag py">Python</span> <code>fastapi</code> impact (<code>APIRouter</code>) vs <code>git grep</code></td>
+              <td class="mono">135,528 B (~29,141 tok)</td>
+              <td class="mono"><strong>2,872 B (~718 tok)</strong> in 64.24 ms</td>
+              <td class="win">-97.5% tokens</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag py">Python</span> <code>fastapi</code> daemon RSS vs full <code>pyright</code> LSP process tree</td>
+              <td class="mono">429.69 MB LSP tree</td>
+              <td class="mono"><strong>13.20 MB</strong> daemon RSS</td>
+              <td class="win">Daemon overhead only</td>
+            </tr>
+            <tr class="grp"><td colspan="4">TypeScript · <code>colinhacks/zod @ 43ef1883df72</code> · Linux x86_64 · <code>typescript-language-server</code></td></tr>
+            <tr>
+              <td><span class="lang-tag ts">TypeScript</span> <code>zod</code> diagnostics (CLI subprocess, 5-run median)</td>
+              <td class="mono">11,665.75 ms cold <code>tsc --noEmit</code></td>
+              <td class="mono"><strong>84.07 ms</strong> (p95: 90.19 ms)</td>
+              <td class="win">138.8× faster</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag ts">TypeScript</span> <code>zod</code> outline (<code>v4/classic/schemas.ts</code>) vs full file read</td>
+              <td class="mono">103,521 B (~25,880 tok)</td>
+              <td class="mono"><strong>33,475 B (~8,369 tok)</strong> in 21.63 ms</td>
+              <td class="win">-67.7% tokens</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag ts">TypeScript</span> <code>zod</code> impact (<code>ZodType</code>) vs <code>git grep</code></td>
+              <td class="mono">101,942 B (~25,392 tok)</td>
+              <td class="mono"><strong>3,763 B (~941 tok)</strong> in 18.70 ms</td>
+              <td class="win">-96.3% tokens</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag ts">TypeScript</span> <code>zod</code> daemon RSS vs full <code>typescript-language-server</code> process tree</td>
+              <td class="mono">985.18 MB LSP tree</td>
+              <td class="mono"><strong>23.79 MB</strong> daemon RSS</td>
+              <td class="win">Daemon overhead only</td>
+            </tr>
+            <tr>
+              <td>MCP stdio <code>initialize</code> (5 cold spawns)</td>
+              <td class="mono">—</td>
+              <td class="mono"><strong>16.20 ms</strong> Windows (p95: 18.63 ms) · <strong>1.27–1.30 ms</strong> Linux</td>
+              <td class="win">Non-blocking startup</td>
+            </tr>
+            <tr>
+              <td><span class="lang-tag rust">Rust</span> Daemon RSS vs full <code>rust-analyzer</code> process tree (<code>fastlsp</code> / <code>ripgrep</code>)</td>
+              <td class="mono">917.04 MB / 1,514.21 MB LSP tree</td>
+              <td class="mono"><strong>7.77 MB / 8.01 MB</strong> daemon RSS</td>
+              <td class="win">LRU max 3 + 15m TTL</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p style="font-size:13.5px;color:var(--text-dim);margin-bottom:22px;">
+        <strong>Full transparency:</strong> <code>fastlsp</code> is a thin daemon in front of real language servers, so the language server's own memory (full LSP process tree, including <code>tsserver</code> children) is reported alongside the daemon RSS. Windows and Linux runs used different machines, so compare <code>fastlsp</code> against its baseline within each row rather than across platforms. The <code>zod</code> <code>impact</code> p95 was 1,449.39 ms (median 18.70 ms). Pinned commits: <code>BurntSushi/ripgrep</code> <code>496a9db8</code>, <code>fastapi/fastapi</code> <code>7cc661ea2f63</code>, <code>colinhacks/zod</code> <code>43ef1883df72</code>. Built-in presets support <code>rust-analyzer</code>, <code>basedpyright</code>/<code>pyright</code>, <code>vtsls</code>/<code>typescript-language-server</code>, and <code>gopls</code>.
+      </p>
+
+      <div class="repro-box">
+        <pre id="repro-code"># Reproduce on your own machine in seconds (Python 3 stdlib only)
+fastlsp bench
+python3 bench/run_bench.py --repo all --runs 5</pre>
+        <button class="copy-btn" onclick="copyText(document.getElementById('repro-code').textContent, this)">Copy</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOCAL STATS & DASHBOARD -->
+  <section id="savings">
+    <div class="container">
+      <div class="sec-kicker">Local Savings Tracker</div>
+      <h2>See What <code>fastlsp</code> Saved You. Locally.</h2>
+      <p class="sec-lead">
+        Every <code>check</code>, <code>outline</code>, <code>impact</code>, and <code>context</code> call is appended to a small local ledger. <code>fastlsp stats</code> summarizes it in the terminal, and <code>fastlsp ui</code> serves an embedded dashboard from the same binary—bound strictly to <code>127.0.0.1</code>, with zero outbound telemetry and no web framework dependencies.
+      </p>
+
+      <div class="savings-grid">
+        <div class="savings-cmds">
+          <div class="cmd-card">
+            <h3><code class="tool-tag" style="font-family:var(--mono);color:var(--accent-soft);">fastlsp stats [--json] [--reset]</code></h3>
+            <p>Total semantic calls, time saved, tokens saved, and median / average latency, broken down by tool. <code>--json</code> prints the full ledger; <code>--reset</code> clears it.</p>
+            <pre><span class="p">$</span> fastlsp stats
++----------------------+----------------------------+
+| Metric               | Value                      |
++----------------------+----------------------------+
+| Total Semantic Calls | ...                        |
+| Total Time Saved     | ...                        |
+| Total Tokens Saved   | ... (% smaller responses)  |
+| Median / Avg Latency | ... ms / ... ms            |
++----------------------+----------------------------+</pre>
+          </div>
+          <div class="cmd-card">
+            <h3><code style="font-family:var(--mono);color:var(--accent-soft);">fastlsp ui [--port 4747] [--no-open]</code></h3>
+            <p>Opens <code>http://127.0.0.1:4747</code> with live KPIs, per-tool and per-language bars, the last 50 calls (refreshing every 2 s), and live daemon and language-server RSS. <code>--port 0</code> picks an ephemeral port.</p>
+            <pre><span class="p">$</span> fastlsp ui
+fastlsp ui listening on http://127.0.0.1:4747</pre>
+          </div>
+          <div class="cmd-card">
+            <h3>Zero-Telemetry by Design</h3>
+            <p>The ledger is a local JSON file (<code>%LOCALAPPDATA%\fastlsp\stats.json</code> on Windows, <code>~/.local/share/fastlsp/stats.json</code> on Linux, <code>~/Library/Application Support/fastlsp/stats.json</code> on macOS). The dashboard never binds <code>0.0.0.0</code> and sends nothing anywhere. <strong>Copy Shareable Card</strong> only copies a short plain-text summary to your clipboard.</p>
+          </div>
+        </div>
+
+        <div class="dash" aria-label="Layout preview of the fastlsp ui dashboard">
+          <div class="dash-bar">
+            <span class="dots"><span class="r"></span><span class="y"></span><span class="g"></span></span>
+            <span class="dash-url">🔒 <b>127.0.0.1:4747</b> · fastlsp · Local Telemetry-Free Dashboard</span>
+            <span class="dash-btn">Copy Shareable Card</span>
+          </div>
+          <div class="dash-body">
+            <div class="dash-kpis">
+              <div class="dash-kpi a"><div class="k">Time Saved</div><div class="v">—</div></div>
+              <div class="dash-kpi a"><div class="k">Tokens Saved</div><div class="v">—</div></div>
+              <div class="dash-kpi"><div class="k">Median Latency</div><div class="v">—</div></div>
+              <div class="dash-kpi"><div class="k">Semantic Calls</div><div class="v">—</div></div>
+            </div>
+            <div class="dash-panel">
+              <div class="t"><span>Live Daemon &amp; Language Servers</span><span class="dash-pill">127.0.0.1 · Local Only</span></div>
+              <table class="dash-table">
+                <thead><tr><th>Workspace</th><th>Language</th><th class="num">Daemon RSS*</th><th class="num">LSP</th></tr></thead>
+                <tbody>
+                  <tr><td>ripgrep</td><td>rust</td><td class="num">8.01 MB</td><td class="num">live RSS</td></tr>
+                  <tr><td>fastapi</td><td>python</td><td class="num">13.20 MB</td><td class="num">live RSS</td></tr>
+                  <tr><td>zod</td><td>typescript</td><td class="num">23.79 MB</td><td class="num">live RSS</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="dash-panel">
+              <div class="t"><span>Shareable card format</span><span>copied to clipboard</span></div>
+              <div class="share-card">fastlsp local stats (100% offline, zero telemetry)<br>- Semantic calls: …<br>- Time saved: …<br>- Tokens saved: … (…% smaller responses)<br>- Median latency: … ms<br>https://github.com/arthurffht/fastlsp</div>
+            </div>
+            <div class="dash-foot">Layout preview · *daemon RSS from bench/RESULTS.md · 100% offline · Zero outbound telemetry · Bound strictly to 127.0.0.1</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECURITY & ISOLATION -->
+  <section id="security">
+    <div class="container">
+      <div class="sec-kicker">Security &amp; Isolation</div>
+      <h2>Built Assuming Every Repository Is Untrusted.</h2>
+      <p class="sec-lead">
+        Local developer daemons touch arbitrary git clones every day. <code>fastlsp</code> enforces strict execution and IPC isolation by default with zero network sockets and zero telemetry.
+      </p>
+
+      <div class="grid-3">
+        <div class="card">
+          <h3>Anti-RCE Repo Config</h3>
+          <p>Repository-level <code>fastlsp.toml</code> files can never declare arbitrary executables, command strings, or shell wrappers—only trusted built-in presets or paths allowlisted in user-global config.</p>
+        </div>
+        <div class="card">
+          <h3>User-Isolated Local IPC</h3>
+          <p>Windows Named Pipes secured with user-SID DACLs (<code>D:P(A;;GA;;;&lt;SID&gt;)</code>) + Win32 Job Objects. Unix sockets use <code>0600</code> permissions inside a <code>0700</code> dir with <code>flock</code> serialization.</p>
+        </div>
+        <div class="card">
+          <h3>Supply Chain &amp; Sandbox</h3>
+          <p>All 6 release archives ship with <code>SHA256SUMS.txt</code> and <a href="https://github.com/arthurffht/fastlsp/attestations/86102969" style="color:var(--accent-soft);text-decoration:underline;">GitHub Build Provenance Attestations</a>. Restricted sandboxes transparently fall back in-process.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- WHEN NOT TO USE -->
+  <section id="when-not">
+    <div class="container">
+      <div class="sec-kicker">Honest Trade-Offs</div>
+      <h2>When NOT to Use <code>fastlsp</code></h2>
+      <p class="sec-lead">
+        <code>fastlsp</code> is purpose-built for iterative engineering on real codebases with installed language servers. Skip it in these three cases:
+      </p>
+
+      <div class="grid-3">
+        <div class="card">
+          <h3>Single-File Throwaway Scripts</h3>
+          <p>Spawning a workspace language server for a one-off 20-line script outside any project manifest adds warmup overhead with little benefit.</p>
+        </div>
+        <div class="card">
+          <h3>No Language Server Installed</h3>
+          <p><code>fastlsp</code> wraps real LSP servers (<code>rust-analyzer</code>, <code>basedpyright</code>, <code>vtsls</code>, <code>gopls</code>); it does not bundle its own compiler or type checker. Run <code>fastlsp doctor</code> to verify.</p>
+        </div>
+        <div class="card">
+          <h3>Bulk AST Codemods</h3>
+          <p><code>fastlsp</code> provides read-only code intelligence with intentionally capped outputs. Use dedicated codemod tools (<code>ast-grep</code>, <code>libcst</code>, <code>jscodeshift</code>, <code>cargo fix</code>) for automated multi-file rewrites.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container foot-inner">
+    <div>MIT License · Copyright (c) 2026 Arthur S. Santos</div>
+    <div class="foot-links">
+      <a href="https://github.com/arthurffht/fastlsp" target="_blank" rel="noopener">Repository</a>
+      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.1.0" target="_blank" rel="noopener">v0.1.0 Releases</a>
+      <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md" target="_blank" rel="noopener">bench/RESULTS.md</a>
+      <a href="https://github.com/arthurffht/fastlsp/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a>
+      <a href="https://github.com/arthurffht/homebrew-tap" target="_blank" rel="noopener">Homebrew Tap</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+  const installSnippets = {
+    brew: "brew install arthurffht/tap/fastlsp",
+    cargo: "cargo install --git https://github.com/arthurffht/fastlsp --tag v0.1.0",
+    releases: "curl -sSLO https://github.com/arthurffht/fastlsp/releases/download/v0.1.0/fastlsp-v0.1.0-x86_64-unknown-linux-musl.tar.gz\ntar -xzf fastlsp-v0.1.0-x86_64-unknown-linux-musl.tar.gz",
+    sha256: "curl -sSLO https://github.com/arthurffht/fastlsp/releases/download/v0.1.0/SHA256SUMS.txt\nsha256sum -c --ignore-missing SHA256SUMS.txt"
+  };
+
+  const installCode = document.getElementById("install-code");
+  document.querySelectorAll(".install-tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".install-tab").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      installCode.textContent = installSnippets[btn.dataset.tab];
+    });
+  });
+
+  function copyText(text, btn) {
+    navigator.clipboard.writeText(text).then(() => {
+      const prev = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => btn.textContent = prev, 1500);
+    });
+  }
+  document.getElementById("install-copy").addEventListener("click", function() {
+    copyText(installCode.textContent, this);
+  });
+
+  // Interactive side-by-side benchmark widget
+  let animId = null;
+  const crates = [
+    "Compiling proc-macro2 v1.0.92",
+    "Compiling regex-syntax v0.8.5",
+    "Compiling aho-corasick v1.1.3",
+    "Compiling grep-searcher v0.1.14",
+    "Compiling ignore v0.4.23",
+    "Compiling ripgrep v14.1.1"
+  ];
+
+  function runWidget() {
+    if (animId) cancelAnimationFrame(animId);
+    const start = performance.now();
+    const duration = 6800; // 6.8s crisp interactive loop
+
+    function tick(now) {
+      const elapsed = now - start;
+      const p = Math.min(elapsed / duration, 1);
+
+      // Left pane: 0.00s -> 24.13s
+      const leftSec = p * 24.131;
+      document.getElementById("w-left-time").textContent = p >= 1 ? "24.13 s" : leftSec.toFixed(2) + " s";
+      document.getElementById("w-left-pill").textContent = p >= 1 ? "24,131 ms · 10,922 tok" : "cold cargo check";
+
+      const cCount = Math.min(crates.length, Math.floor(p * (crates.length + 1)));
+      let lHtml = '<div><span class="c-prompt">$</span>cargo check --all-targets</div>';
+      for (let i = 0; i < cCount; i++) {
+        lHtml += '<div class="c-dim">   ' + crates[i] + '</div>';
+      }
+      if (p >= 1) {
+        lHtml += '<div class="c-bad">Finished in 24.13s</div>';
+        lHtml += '<div style="margin-top:8px;"><span class="c-prompt">$</span>cat crates/searcher/src/searcher/mod.rs</div>';
+        lHtml += '<div class="c-bad">43,685 bytes dumped (~10,922 tokens)</div>';
+      }
+      document.getElementById("w-left-code").innerHTML = lHtml;
+
+      // Right pane finishes immediately
+      const rDone = elapsed >= 220;
+      document.getElementById("w-right-time").textContent = rDone ? "23.0 ms" : (elapsed * 0.1).toFixed(1) + " ms";
+      let rHtml = '<div><span class="c-prompt">$</span>fastlsp check crates/searcher/src/searcher/mod.rs</div>';
+      if (rDone) {
+        rHtml += '<div class="c-ok">✓ 0 errors · 23.0 ms (1,047× faster)</div>';
+      }
+      if (elapsed >= 1200) {
+        rHtml += '<div style="margin-top:10px;"><span class="c-prompt">$</span>fastlsp outline crates/searcher/src/searcher/mod.rs</div>';
+        rHtml += '<div class="c-cyan">struct SearcherBuilder [L21-L112]</div>';
+        rHtml += '<div class="c-cyan">struct Searcher [L114-L168]  (+101 symbols)</div>';
+        rHtml += '<div class="c-ok">✓ 939 tokens in 27.5 ms (-91.4% context)</div>';
+      }
+      if (elapsed >= 2400) {
+        rHtml += '<div style="margin-top:10px;"><span class="c-prompt">$</span>fastlsp mcp</div>';
+        rHtml += '<div class="c-ok">✓ 4 tools · 268 schema tokens · 16.2 ms init</div>';
+      }
+      document.getElementById("w-right-code").innerHTML = rHtml;
+
+      if (p < 1) animId = requestAnimationFrame(tick);
+    }
+    animId = requestAnimationFrame(tick);
+  }
+
+  document.getElementById("replay-btn").addEventListener("click", runWidget);
+  runWidget();
+</script>
+</body>
+</html>
