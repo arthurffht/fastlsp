@@ -588,12 +588,13 @@ pub fn format_duration_ms(ms: u64) -> String {
 }
 
 /// Formats an unsigned integer with ASCII comma thousands separators.
+#[allow(unknown_lints, clippy::manual_is_multiple_of)]
 pub fn format_count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     let len = digits.len();
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
+        if idx > 0 && (len - idx) % 3 == 0 {
             out.push(',');
         }
         out.push(ch);
