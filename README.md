@@ -56,13 +56,20 @@ fastlsp bench
 
 ## Usage
 
-Add this command to any MCP client as a stdio server:
+fastlsp works with **any MCP-compatible coding agent or editor** over standard `stdio` MCP (Grok Build, Claude Code, Codex, or any custom MCP client):
 
-```bash
-fastlsp mcp
+```json
+{
+  "mcpServers": {
+    "fastlsp": {
+      "command": "fastlsp",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-`fastlsp install --client <name>` writes the entry for Claude Code, Codex or Antigravity. For anything else, `fastlsp install --print-config json` prints a block to paste. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+Use `fastlsp install --print-config json|toml` to print a snippet, or `fastlsp install --client <name>` for automatic setup. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 | Tool | Returns |
 | --- | --- |

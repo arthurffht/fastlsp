@@ -4,9 +4,36 @@ fastlsp works without a configuration file. Run `fastlsp doctor` to see which la
 
 ## MCP clients
 
+fastlsp works with **any MCP-compatible coding agent or editor** over standard `stdio` MCP — including Grok Build, Claude Code, Codex, or any custom MCP client.
+
+### Universal `stdio` setup
+
+Add `fastlsp mcp` to your client's MCP server configuration:
+
+```json
+{
+  "mcpServers": {
+    "fastlsp": {
+      "command": "fastlsp",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For TOML-based clients (`fastlsp install --print-config toml`):
+
+```toml
+[mcp_servers.fastlsp]
+command = "fastlsp"
+args = ["mcp"]
+```
+
+You can also print the JSON snippet with `fastlsp install --print-config json`. If the client does not inherit your `PATH`, use the absolute path of the binary as `command`.
+
 ### Automatic setup
 
-`fastlsp install` edits the client's own configuration file. It keeps the rest of the file intact and saves a backup next to it as `<file>.fastlsp.bak`.
+For supported local config layouts, `fastlsp install` edits the client's configuration file in place, preserves all unrelated keys and comments, and saves a backup next to it as `<file>.fastlsp.bak`.
 
 ```bash
 # Show the planned changes without writing anything
@@ -27,33 +54,6 @@ fastlsp install --client claude --uninstall --with-rules
 | `all` | All of the above | All of the above |
 
 `--with-rules` adds a short block, between `<!-- fastlsp:start -->` and `<!-- fastlsp:end -->`, that tells the agent when to use each tool.
-
-### Manual setup
-
-For any other client, print a block and paste it into the client's MCP configuration.
-
-`fastlsp install --print-config json`:
-
-```json
-{
-  "mcpServers": {
-    "fastlsp": {
-      "command": "fastlsp",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-`fastlsp install --print-config toml`:
-
-```toml
-[mcp_servers.fastlsp]
-command = "fastlsp"
-args = ["mcp"]
-```
-
-If the client does not inherit your `PATH`, use the absolute path of the binary as `command`.
 
 ## Post-edit hook
 
@@ -130,7 +130,7 @@ fastlsp ui --port 4747 --no-open   # port 0 picks a free port
 
 The ledger keeps running totals and the last 50 calls.
 
-- **Client** comes from the name an MCP client sends when it connects, or from environment variables and parent processes. Set `FASTLSP_CLIENT` to choose the label yourself.
+- **Client** comes from the `clientInfo.name` any MCP client sends on `initialize`, or from environment variables and parent processes. Known aliases normalize cleanly (for example Grok Build, Claude Code, and Codex), while any other MCP client name is preserved verbatim. Set `FASTLSP_CLIENT` to choose the label yourself.
 - **Tokens saved** covers `outline` and `context` only. It is the size of the file minus the size of the output, divided by 4. A call that returns more than the file counts as zero.
 - **Time saved** needs a baseline. `fastlsp bench` times the CLI checker once for the workspace: `cargo check`, `tsc --noEmit`, `pyright` or `go vet`. Each later `check` or `hook` call in that workspace is credited with that time minus its own duration; other tools are not counted toward time saved.
 

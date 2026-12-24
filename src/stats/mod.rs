@@ -1,5 +1,5 @@
 mod client;
-pub use client::detect_client;
+pub use client::{detect_client, normalize_client_label};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::root::{resolve_workspace, Language};
+use crate::daemon::root::{
+    canonicalize_best_effort, detect_git_worktree, resolve_workspace, Language,
+};
 use crate::error::Result;
 use crate::lsp::uri::strip_windows_verbatim_prefix;
 
@@ -121,9 +123,18 @@ impl StatsLedger {
 
     /// Appends a measured call record into cumulative totals, breakdowns, and the 50-entry ring buffer.
     pub fn record(&mut self, mut record: CallRecord) {
+        let matched_baseline_key =
+            find_matching_baseline_key(&self.workspace_baselines, &record.workspace)
+                .map(str::to_owned);
+        record.workspace = matched_baseline_key
+            .clone()
+            .unwrap_or_else(|| normalize_workspace_key(&record.workspace));
+        record.client = normalize_client_label(&record.client);
+
         let baseline = if is_check_comparable_tool(&record.tool) {
-            self.workspace_baselines
-                .get(&record.workspace)
+            matched_baseline_key
+                .as_deref()
+                .and_then(|key| self.workspace_baselines.get(key))
                 .map(|b| b.baseline_ms)
         } else {
             None
@@ -171,6 +182,54 @@ impl StatsLedger {
             self.recent_calls.pop_front();
         }
         self.recent_calls.push_back(record);
+    }
+
+    /// Unifies sub-package workspace entries under matching ancestor baseline roots
+    /// so monorepos collapse into a single workspace row with both calls and baseline.
+    pub fn unify_workspaces(&mut self) {
+        let mut normalized_baselines: BTreeMap<String, WorkspaceBaseline> = BTreeMap::new();
+        for (raw_key, baseline) in std::mem::take(&mut self.workspace_baselines) {
+            let key = normalize_workspace_key(&raw_key);
+            normalized_baselines
+                .entry(key)
+                .and_modify(|existing| {
+                    if baseline.timestamp_unix_ms >= existing.timestamp_unix_ms {
+                        *existing = baseline.clone();
+                    }
+                })
+                .or_insert(baseline);
+        }
+        self.workspace_baselines = normalized_baselines;
+
+        let mut merged_workspaces: BTreeMap<String, ToolStats> = BTreeMap::new();
+        for (raw_ws, stats) in std::mem::take(&mut self.by_workspace) {
+            let canonical = find_matching_baseline_key(&self.workspace_baselines, &raw_ws)
+                .map(str::to_owned)
+                .unwrap_or_else(|| normalize_workspace_key(&raw_ws));
+            merge_tool_stats(merged_workspaces.entry(canonical).or_default(), &stats);
+        }
+        self.by_workspace = merged_workspaces;
+
+        for call in &mut self.recent_calls {
+            call.workspace = find_matching_baseline_key(&self.workspace_baselines, &call.workspace)
+                .map(str::to_owned)
+                .unwrap_or_else(|| normalize_workspace_key(&call.workspace));
+        }
+    }
+
+    /// Normalizes persisted client labels (e.g. legacy `Cursor` -> `Grok Build`)
+    /// while preserving arbitrary custom MCP client names verbatim.
+    fn normalize_clients(&mut self) {
+        let mut merged_clients: BTreeMap<String, ToolStats> = BTreeMap::new();
+        for (raw_client, stats) in std::mem::take(&mut self.by_client) {
+            let label = normalize_client_label(&raw_client);
+            merge_tool_stats(merged_clients.entry(label).or_default(), &stats);
+        }
+        self.by_client = merged_clients;
+
+        for call in &mut self.recent_calls {
+            call.client = normalize_client_label(&call.client);
+        }
     }
 
     /// Computes average call latency in milliseconds across all recorded calls.
@@ -340,6 +399,8 @@ pub fn load_ledger_from(path: &Path) -> Result<StatsLedger> {
             );
         }
     }
+    ledger.unify_workspaces();
+    ledger.normalize_clients();
     ledger.has_measured_baseline = !ledger.workspace_baselines.is_empty();
     while ledger.recent_calls.len() > MAX_RECENT_CALLS {
         ledger.recent_calls.pop_front();
@@ -442,6 +503,7 @@ pub(crate) fn record_baseline(
             timestamp_unix_ms,
         },
     );
+    ledger.unify_workspaces();
     ledger.has_measured_baseline = true;
     save_ledger_atomic(path, &ledger)
 }
@@ -690,22 +752,111 @@ pub fn format_count(n: u64) -> String {
 
 fn resolve_workspace_label(target_file: Option<&Path>) -> String {
     if let Some(file) = target_file {
-        if let Ok(key) = resolve_workspace(file) {
+        let abs = if file.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(file))
+                .unwrap_or_else(|_| file.to_path_buf())
+        } else {
+            file.to_path_buf()
+        };
+        let abs = canonicalize_best_effort(&abs);
+        let start_dir = if abs.is_dir() {
+            abs.as_path()
+        } else {
+            abs.parent().unwrap_or(abs.as_path())
+        };
+        if let Some(wt) = detect_git_worktree(start_dir) {
+            return normalize_display_path(&wt.worktree_root);
+        }
+        if let Ok(key) = resolve_workspace(&abs) {
             return normalize_display_path(&key.manifest_root);
         }
-        if let Some(parent) = file.parent() {
-            return normalize_display_path(parent);
-        }
+        return normalize_display_path(start_dir);
     }
-    std::env::current_dir()
-        .map(|p| normalize_display_path(&p))
-        .unwrap_or_else(|_| "unknown".to_string())
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(wt) = detect_git_worktree(&cwd) {
+            return normalize_display_path(&wt.worktree_root);
+        }
+        return normalize_display_path(&cwd);
+    }
+    "unknown".to_string()
 }
 
 fn normalize_display_path(path: &Path) -> String {
     let canonical = fs::canonicalize(path).ok();
     let raw = canonical.as_deref().unwrap_or(path).to_string_lossy();
-    strip_windows_verbatim_prefix(&raw).replace('\\', "/")
+    normalize_workspace_key(&raw)
+}
+
+fn is_windows_drive_root(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
+}
+
+fn trim_trailing_slash(s: &str) -> &str {
+    if s == "/" || is_windows_drive_root(s) {
+        return s;
+    }
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/"
+    } else if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && s.len() > 2
+    {
+        &s[..3]
+    } else {
+        trimmed
+    }
+}
+
+fn normalize_workspace_key(path: &str) -> String {
+    let stripped = strip_windows_verbatim_prefix(path).replace('\\', "/");
+    trim_trailing_slash(&stripped).to_string()
+}
+
+fn parent_normalized_path(path: &str) -> Option<&str> {
+    let trimmed = trim_trailing_slash(path);
+    if trimmed.is_empty() || trimmed == "/" || is_windows_drive_root(trimmed) {
+        return None;
+    }
+    let idx = trimmed.rfind('/')?;
+    if idx == 0 {
+        Some("/")
+    } else {
+        let parent = &trimmed[..idx];
+        if parent.len() == 2
+            && parent.as_bytes()[0].is_ascii_alphabetic()
+            && parent.as_bytes()[1] == b':'
+        {
+            Some(&trimmed[..=idx])
+        } else {
+            Some(parent)
+        }
+    }
+}
+
+fn find_matching_baseline_key<'a>(
+    baselines: &'a BTreeMap<String, WorkspaceBaseline>,
+    workspace: &str,
+) -> Option<&'a str> {
+    let normalized = normalize_workspace_key(workspace);
+    let mut current: Option<&str> = Some(normalized.as_str());
+    while let Some(dir) = current {
+        if let Some((key, _)) = baselines.get_key_value(dir) {
+            return Some(key.as_str());
+        }
+        current = parent_normalized_path(dir);
+    }
+    None
+}
+
+fn merge_tool_stats(dst: &mut ToolStats, src: &ToolStats) {
+    dst.calls = dst.calls.saturating_add(src.calls);
+    dst.duration_ms = dst.duration_ms.saturating_add(src.duration_ms);
+    dst.time_saved_ms = dst.time_saved_ms.saturating_add(src.time_saved_ms);
+    dst.tokens_saved = dst.tokens_saved.saturating_add(src.tokens_saved);
 }
 
 fn now_unix_ms() -> u64 {
@@ -1003,5 +1154,154 @@ mod tests {
             None => std::env::remove_var(STATS_PATH_ENV),
         }
         assert_eq!(resolved, custom);
+    }
+
+    #[test]
+    fn monorepo_subpackage_calls_merge_with_ancestor_baseline() {
+        let mut ledger = StatsLedger::new(1_700_000_000_000);
+        ledger.workspace_baselines.insert(
+            "/repo/zod".to_string(),
+            WorkspaceBaseline {
+                baseline_ms: 11_300,
+                command: "tsc --noEmit".to_string(),
+                timestamp_unix_ms: 1_700_000_000_000,
+            },
+        );
+        ledger.has_measured_baseline = true;
+
+        ledger.record(CallRecord {
+            timestamp_unix_ms: 1_700_000_001_000,
+            tool: "check".to_string(),
+            workspace: "/repo/zod/packages/zod".to_string(),
+            language: "typescript".to_string(),
+            duration_ms: 85,
+            saved_ms: None,
+            client: "Grok Build".into(),
+            output_bytes: 120,
+            raw_bytes: None,
+            tokens_saved: 0,
+        });
+        ledger.record(CallRecord {
+            timestamp_unix_ms: 1_700_000_002_000,
+            tool: "check".to_string(),
+            workspace: "/repo/zod/packages/zod".to_string(),
+            language: "typescript".to_string(),
+            duration_ms: 115,
+            saved_ms: None,
+            client: "Grok Build".into(),
+            output_bytes: 96,
+            raw_bytes: None,
+            tokens_saved: 0,
+        });
+        ledger.record(CallRecord {
+            timestamp_unix_ms: 1_700_000_003_000,
+            tool: "outline".to_string(),
+            workspace: "/repo/zod/packages/zod".to_string(),
+            language: "typescript".to_string(),
+            duration_ms: 12,
+            saved_ms: None,
+            client: "Grok Build".into(),
+            output_bytes: 200,
+            raw_bytes: Some(2_200),
+            tokens_saved: 500,
+        });
+
+        // All sub-package calls collapse into the single ancestor workspace row.
+        assert_eq!(ledger.by_workspace.len(), 1);
+        let ws = ledger
+            .by_workspace
+            .get("/repo/zod")
+            .expect("unified ancestor workspace row");
+        assert_eq!(ws.calls, 3);
+        assert_eq!(ws.duration_ms, 212);
+        let expected_saved = (11_300 - 85) + (11_300 - 115);
+        assert_eq!(ws.time_saved_ms, expected_saved);
+        assert_eq!(ws.tokens_saved, 500);
+        assert_eq!(ledger.total_saved_ms, expected_saved);
+        assert_eq!(ledger.total_baseline_ms, 22_600);
+        assert!(ledger
+            .recent_calls
+            .iter()
+            .all(|call| call.workspace == "/repo/zod"));
+
+        // Sibling directory sharing only a string prefix must NOT match `/repo/zod`.
+        ledger.record(CallRecord {
+            timestamp_unix_ms: 1_700_000_004_000,
+            tool: "check".to_string(),
+            workspace: "/repo/zod-extra".to_string(),
+            language: "typescript".to_string(),
+            duration_ms: 50,
+            saved_ms: None,
+            client: "CLI".into(),
+            output_bytes: 64,
+            raw_bytes: None,
+            tokens_saved: 0,
+        });
+        assert_eq!(ledger.by_workspace.len(), 2);
+        assert_eq!(ledger.by_workspace["/repo/zod-extra"].time_saved_ms, 0);
+        assert_eq!(ledger.recent_calls.back().unwrap().saved_ms, None);
+    }
+
+    #[test]
+    fn recording_ancestor_baseline_unifies_prior_subpackage_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stats_path = tmp.path().join("stats.json");
+        let repo_root = tmp.path().join("zod");
+        let sub_pkg = repo_root.join("packages").join("zod");
+        fs::create_dir_all(&sub_pkg).unwrap();
+
+        let sub_ws = normalize_display_path(&sub_pkg);
+        let root_ws = normalize_display_path(&repo_root);
+
+        append_record_to(
+            &stats_path,
+            CallRecord {
+                timestamp_unix_ms: 1_700_000_001_000,
+                tool: "outline".to_string(),
+                workspace: sub_ws.clone(),
+                language: "typescript".to_string(),
+                duration_ms: 18,
+                saved_ms: None,
+                client: "Cursor".into(),
+                output_bytes: 100,
+                raw_bytes: Some(900),
+                tokens_saved: 200,
+            },
+        )
+        .unwrap();
+
+        record_baseline(&stats_path, &repo_root, "tsc --noEmit".into(), 11_300).unwrap();
+
+        let loaded = load_ledger_from(&stats_path).unwrap();
+        assert_eq!(loaded.by_workspace.len(), 1);
+        assert!(loaded.by_workspace.contains_key(&root_ws));
+        assert!(!loaded.by_workspace.contains_key(&sub_ws));
+        assert_eq!(loaded.by_workspace[&root_ws].calls, 1);
+        assert_eq!(loaded.recent_calls[0].workspace, root_ws);
+        // Legacy "Cursor" client is merged into "Grok Build".
+        assert_eq!(loaded.by_client.get("Grok Build").unwrap().calls, 1);
+        assert!(!loaded.by_client.contains_key("Cursor"));
+        assert_eq!(loaded.recent_calls[0].client, "Grok Build");
+    }
+
+    #[test]
+    fn resolve_workspace_label_prefers_git_root_for_monorepo_subpackages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("zod");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let sub_src = root.join("packages").join("zod").join("src");
+        fs::create_dir_all(&sub_src).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        fs::write(root.join("packages").join("zod").join("package.json"), "{}").unwrap();
+        fs::write(
+            root.join("packages").join("zod").join("tsconfig.json"),
+            "{}",
+        )
+        .unwrap();
+        let ts_file = sub_src.join("index.ts");
+        fs::write(&ts_file, "export const z = 1;").unwrap();
+
+        let label = resolve_workspace_label(Some(&ts_file));
+        assert_eq!(label, normalize_display_path(&root));
     }
 }

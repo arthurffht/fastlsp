@@ -6,8 +6,8 @@ const ENV_CLIENTS: &[(&str, &str)] = &[
     ("GROK_BUILD", "Grok Build"),
     ("OPENCODE", "OpenCode"),
     ("OPENCODE_CLIENT", "OpenCode"),
-    ("CURSOR_AGENT", "Cursor"),
-    ("CURSOR_TRACE_ID", "Cursor"),
+    ("CURSOR_AGENT", "Grok Build"),
+    ("CURSOR_TRACE_ID", "Grok Build"),
     ("CLAUDECODE", "Claude Code"),
     ("CLAUDE_CODE", "Claude Code"),
     ("CODEX_CLI", "Codex"),
@@ -52,7 +52,7 @@ fn known(name: &str) -> Option<&'static str> {
         ("t3 code", "T3 Code"),
         ("t3-code", "T3 Code"),
         ("t3code", "T3 Code"),
-        ("cursor", "Cursor"),
+        ("cursor", "Grok Build"),
         ("windsurf", "Windsurf"),
         ("visual studio code", "VS Code"),
         ("vs code", "VS Code"),
@@ -190,6 +190,13 @@ fn resolve_from_ancestors(ancestors: &[AncestorProcess]) -> Option<&'static str>
         .find_map(match_ancestor)
 }
 
+pub fn normalize_client_label(raw: &str) -> String {
+    match clean(raw) {
+        Some(cleaned) => known(&cleaned).unwrap_or(&cleaned).into(),
+        None => "Unknown".into(),
+    }
+}
+
 fn detect_client_with<F, G>(
     session: Option<&str>,
     fallback: &str,
@@ -201,7 +208,7 @@ where
     G: FnOnce() -> Vec<AncestorProcess>,
 {
     if let Some(label) = get_env("FASTLSP_CLIENT").and_then(|s| clean(&s)) {
-        return label;
+        return known(&label).unwrap_or(&label).into();
     }
     if let Some(name) = session.and_then(clean) {
         return known(&name).unwrap_or(&name).into();
@@ -399,14 +406,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn client_names_are_distinct_and_cover_all_major_agents() {
+    fn client_names_map_known_aliases_and_preserve_universal_mcp_clients() {
         for (name, label) in [
             ("GROK", "Grok Build"),
             ("Grok Build", "Grok Build"),
             ("grok-build", "Grok Build"),
-            ("Cursor", "Cursor"),
-            ("Cursor Agent", "Cursor"),
-            ("cursor", "Cursor"),
+            ("Cursor", "Grok Build"),
+            ("Cursor Agent", "Grok Build"),
+            ("cursor", "Grok Build"),
             ("opencode", "OpenCode"),
             ("OpenCode", "OpenCode"),
             ("opencode-cli", "OpenCode"),
@@ -432,12 +439,36 @@ mod tests {
         ] {
             assert_eq!(known(name), Some(label), "failed for input '{name}'");
         }
-        assert_ne!(known("cursor"), known("grok"));
+        assert_eq!(known("cursor"), Some("Grok Build"));
+        assert_eq!(known("cursor"), known("grok-build"));
         assert_ne!(known("opencode"), known("vscode"));
         assert_eq!(known("analyzed"), None);
         assert_eq!(known("gpt3"), None);
-        assert_eq!(known("my-custom-mcp"), None);
+        assert_eq!(known("my-custom-agent"), None);
+        assert_eq!(known("neovim-mcp"), None);
+        assert_eq!(known("cline"), None);
+        assert_eq!(known("roo-code"), None);
         assert_eq!(clean(" Demo\n"), Some("Demo".into()));
+
+        // Any custom MCP client name is normalized cleanly and preserved verbatim.
+        for custom in ["my-custom-agent", "neovim-mcp", "cline", "roo-code"] {
+            assert_eq!(normalize_client_label(custom), custom);
+            assert_eq!(
+                detect_client_with(Some(custom), "Unknown", |_| None, Vec::new),
+                custom
+            );
+            assert_eq!(
+                detect_client_with(
+                    None,
+                    "Unknown",
+                    |k| (k == "FASTLSP_CLIENT").then(|| format!("  {custom}\r\n")),
+                    Vec::new
+                ),
+                custom
+            );
+        }
+        assert_eq!(normalize_client_label("Cursor"), "Grok Build");
+        assert_eq!(normalize_client_label(" \t\n "), "Unknown");
     }
 
     #[test]
@@ -456,7 +487,7 @@ mod tests {
             ]
         };
 
-        // 1. FASTLSP_CLIENT override wins over everything.
+        // 1. FASTLSP_CLIENT override wins over everything (and normalizes known aliases).
         let label = detect_client_with(
             Some("claude-code"),
             "CLI",
@@ -464,6 +495,15 @@ mod tests {
             ancestors_cursor,
         );
         assert_eq!(label, "Custom Override");
+        assert_eq!(
+            detect_client_with(
+                None,
+                "CLI",
+                |k| (k == "FASTLSP_CLIENT").then(|| "cursor".into()),
+                Vec::new,
+            ),
+            "Grok Build"
+        );
 
         // 2. MCP clientInfo.name wins over env vars and ancestors.
         let label = detect_client_with(
@@ -474,7 +514,15 @@ mod tests {
         );
         assert_eq!(label, "OpenCode");
 
-        // 3. Env vars map Cursor and OpenCode distinctly and win over ancestors.
+        let custom_label = detect_client_with(
+            Some(" my-custom-agent\x07\n"),
+            "Unknown",
+            |k| (k == "CURSOR_AGENT").then(|| "1".into()),
+            ancestors_cursor,
+        );
+        assert_eq!(custom_label, "my-custom-agent");
+
+        // 3. Env vars map Cursor signals directly to Grok Build and OpenCode distinctly.
         assert_eq!(
             detect_client_with(
                 None,
@@ -482,7 +530,16 @@ mod tests {
                 |k| (k == "CURSOR_AGENT").then(|| "1".into()),
                 Vec::new
             ),
-            "Cursor"
+            "Grok Build"
+        );
+        assert_eq!(
+            detect_client_with(
+                None,
+                "CLI",
+                |k| (k == "CURSOR_TRACE_ID").then(|| "trace-123".into()),
+                Vec::new
+            ),
+            "Grok Build"
         );
         assert_eq!(
             detect_client_with(
@@ -512,10 +569,10 @@ mod tests {
             "OpenCode"
         );
 
-        // 4. Ancestor chain skips shells and finds known editor/agent.
+        // 4. Ancestor chain skips shells and maps Cursor.exe directly to Grok Build.
         assert_eq!(
             detect_client_with(None, "CLI", env_none, ancestors_cursor),
-            "Cursor"
+            "Grok Build"
         );
 
         // 5. Fallback when nothing matches.

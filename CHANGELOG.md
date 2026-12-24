@@ -4,6 +4,26 @@ All notable changes to `fastlsp` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-24
+
+### Added
+
+- **Cross-OS End-to-End Binary Smoke Tests**:
+  - Added `tests/e2e_binary_smoke.rs` and wired it into the CI matrix across `ubuntu-24.04`, `macos-15`, `windows-latest`, and `windows-11-arm`, verifying `--version`, `doctor`, `stats --json`, a real MCP `stdio` JSON-RPC round-trip (`initialize` + `tools/list`), and `fastlsp ui --port 0 --no-open` HTTP `/api/stats` and `/api/status` health checks.
+
+### Changed
+
+- **Universal MCP Client Support & Client Alias Normalization**:
+  - Unified legacy editor/agent client aliases across client detection, ledger normalization, and the local dashboard so overlapping signals map to a single canonical agent label.
+  - Normalized and preserved any arbitrary MCP `clientInfo.name` or `FASTLSP_CLIENT` value verbatim (with clean alias normalization for known clients) instead of restricting to a hardcoded list.
+  - Updated `README.md` and `docs/CONFIGURATION.md` to highlight universal `stdio` MCP compatibility with a clean `mcpServers` JSON snippet.
+
+### Fixed
+
+- **Monorepo Duplicate Workspace Rows**:
+  - Fixed workspace resolution and baseline matching so sub-package calls inside a monorepo walk parent directories to match ancestor baselines and collapse into a single canonical workspace row with both call counts and measured `time_saved_ms`.
+  - Preferred enclosing git repository roots in stats workspace labeling and unified prior sub-package entries automatically on ledger load and baseline recording.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
