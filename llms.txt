@@ -52,4 +52,4 @@ fastlsp ui                   # open the local savings and latency dashboard (127
 - [Configuration guide](https://github.com/arthurffht/fastlsp/blob/main/docs/CONFIGURATION.md): Client configs (JSON/TOML), overrides, and daemon settings
 - [Security Policy](https://github.com/arthurffht/fastlsp/blob/main/SECURITY.md): Supported versions, private vulnerability reporting, and security boundaries
 - [Threat Model](https://github.com/arthurffht/fastlsp/blob/main/docs/SECURITY.md): Local-only execution model, IPC isolation, and workspace confinement
-- [Release v0.4.0](https://github.com/arthurffht/fastlsp/releases/tag/v0.4.0): Prebuilt binaries and `SHA256SUMS.txt`
+- [Release v0.5.0](https://github.com/arthurffht/fastlsp/releases/tag/v0.5.0): Prebuilt binaries and `SHA256SUMS.txt`
