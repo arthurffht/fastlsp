@@ -14,14 +14,14 @@ P_WRITTEN="$(printf 'Writ''ten by')"
 P_POWERED="$(printf 'Power''ed by')"
 P_AUTHORED="$(printf 'Auth''ored by')"
 
-VENDORS="(Grok|xAI|Anthropic|OpenAI|Cursor|Claude|Codex|Antigravity|Gemini|T3 Code|Windsurf|Zed|VS Code|Visual Studio Code)"
+VENDORS="(Grok|xAI|Anthropic|OpenAI|Cursor|Claude|Codex|Antigravity|Gemini|OpenCode|T3 Code|Windsurf|Zed|VS Code|Visual Studio Code)"
 PHRASES="(${P_GEN}|${P_BUILT}|${P_WRITTEN}|${P_POWERED}|${P_AUTHORED})[[:space:]]+.*\\b$VENDORS\\b"
 STRICT_ATTRIBUTION_PATTERN="(${P_TRAILER}|$PHRASES)"
-CLIENT_TARGET_PATTERN="\\b(Grok|xAI|Anthropic|OpenAI|Cursor|Claude|Codex|Antigravity|Gemini)\\b"
+CLIENT_TARGET_PATTERN="\\b(Grok|xAI|Anthropic|OpenAI|Cursor|Claude|Codex|Antigravity|Gemini|OpenCode)\\b"
 
 is_client_target_allowed_file() {
   case "$1" in
-    src/install/*|src/cli.rs|src/stats/*|src/mcp/*|src/ui/*|tests/*|README.md)
+    src/install/*|src/cli.rs|src/cli/*|src/stats/*|src/mcp/*|src/ui/*|tests/*|README.md|docs/*)
       return 0
       ;;
     *)
@@ -68,7 +68,9 @@ if git rev-parse --verify HEAD >/dev/null 2>&1; then
   COMMIT_LOG="$(git log --format='%B')"
   if printf '%s\n' "$COMMIT_LOG" | grep -Ei "$STRICT_ATTRIBUTION_PATTERN" \
     | grep -Eiv '^[[:space:]]*Co-Authored-By:[[:space:]]+(Grok Build|Cursor)([[:space:]]+<[^>]+>)?[[:space:]]*$' >/dev/null; then
-    echo "ERROR: Disallowed attribution in git commit history."
+    echo "ERROR: Disallowed attribution in git commit history:"
+    printf '%s\n' "$COMMIT_LOG" | grep -Ei "$STRICT_ATTRIBUTION_PATTERN" \
+      | grep -Eiv '^[[:space:]]*Co-Authored-By:[[:space:]]+(Grok Build|Cursor)([[:space:]]+<[^>]+>)?[[:space:]]*$' || true
     STATUS=1
   fi
   if printf '%s\n' "$COMMIT_LOG" | grep -E "$SECRET_PATTERN" >/dev/null 2>&1; then

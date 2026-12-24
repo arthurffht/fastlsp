@@ -813,3 +813,26 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
     let (missing_head, _) = send_http_1_1(port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     assert!(missing_head.starts_with("HTTP/1.1 404 Not Found\r\n"));
 }
+
+#[test]
+fn cli_help_and_non_tty_zero_arg_behavior_unchanged() {
+    for flag in ["--help", "-h"] {
+        let out = Command::new(fastlsp_bin())
+            .arg(flag)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run fastlsp help");
+        assert!(out.status.success(), "{flag} failed: {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage: fastlsp"));
+    }
+
+    // Piped/non-TTY zero-arg invocation must print usage and exit non-zero (never launch UI).
+    let piped = Command::new(fastlsp_bin())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fastlsp with no args and null stdin");
+    assert!(!piped.status.success());
+    let stderr = String::from_utf8_lossy(&piped.stderr);
+    assert!(stderr.contains("Usage: fastlsp"));
+}

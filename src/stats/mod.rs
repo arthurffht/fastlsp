@@ -308,6 +308,8 @@ pub fn load_ledger_from(path: &Path) -> Result<StatsLedger> {
         // v1 saved estimates cannot be recovered as measurements.
         ledger.version = STATS_LEDGER_VERSION;
         ledger.total_baseline_ms = 0;
+        ledger.total_saved_ms = 0;
+        ledger.comparable_output_bytes = 0;
         ledger.total_baseline_bytes = 0;
         ledger.total_tokens_saved = 0;
         for entry in ledger
@@ -319,17 +321,21 @@ pub fn load_ledger_from(path: &Path) -> Result<StatsLedger> {
             entry.time_saved_ms = 0;
         }
         for call in &mut ledger.recent_calls {
+            call.saved_ms = None;
+            call.raw_bytes = None;
             call.tokens_saved = 0;
             call.client = "Unknown".into();
         }
-        ledger.by_client.insert(
-            "Unknown".into(),
-            ToolStats {
-                calls: ledger.total_calls,
-                duration_ms: ledger.total_duration_ms,
-                ..Default::default()
-            },
-        );
+        if ledger.total_calls > 0 {
+            ledger.by_client.insert(
+                "Unknown".into(),
+                ToolStats {
+                    calls: ledger.total_calls,
+                    duration_ms: ledger.total_duration_ms,
+                    ..Default::default()
+                },
+            );
+        }
     }
     ledger.has_measured_baseline = !ledger.workspace_baselines.is_empty();
     while ledger.recent_calls.len() > MAX_RECENT_CALLS {

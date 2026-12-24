@@ -51,7 +51,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 
-[target.'cfg(windows)'.build-dependencies]
+[build-dependencies]
 object = { version = "0.36.7", default-features = false, features = ["write_std", "coff"] }
 
 [target.'cfg(unix)'.dependencies]

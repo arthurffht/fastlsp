@@ -1,14 +1,11 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=assets/fastlsp.ico");
-        #[cfg(windows)]
         embed_icon().expect("failed to embed fastlsp.ico");
-        #[cfg(not(windows))]
-        panic!("Windows icon compilation requires a Windows build host");
     }
 }
 
-#[cfg(windows)]
 fn embed_icon() -> Result<(), Box<dyn std::error::Error>> {
     use object::{
         write::{Object, Relocation},
