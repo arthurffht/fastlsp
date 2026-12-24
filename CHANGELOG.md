@@ -4,7 +4,7 @@ All notable changes to `fastlsp` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-24
 
 ### Added
 
@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - At most 128 documents stay open per language server. The least recently used one is closed and its diagnostics are dropped.
 - Allowlisted binaries with a known server name receive that server's default arguments, such as `--stdio`.
 - `workspace/configuration` is answered per requested section, including dotted paths.
+- The daemon and statistics code is organized into focused modules, and daemon and IPC failures are typed errors. Messages, the IPC protocol and the stored statistics are unchanged.
 
 ### Fixed
 

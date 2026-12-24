@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are released for the latest minor version on the `main` branch (`0.5.x`).
+Security fixes are released for the latest minor version on the `main` branch (`0.6.x`).
 
 ## Reporting a Vulnerability
 
