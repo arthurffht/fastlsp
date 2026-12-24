@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,14 +11,20 @@ use serde_json::{json, Value};
 use super::documents::SyncedDocument;
 use super::pool::retire_sessions;
 use super::{lock, DaemonState};
+use crate::daemon::root::Language;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
     ipc_endpoint_display, process_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
 };
+use crate::lsp::client::LspClient;
 use crate::lsp::diagnostics::MAX_DIAGNOSTICS_CAP;
-use crate::lsp::encoding::Position;
-use crate::lsp::fuzzy::locate_symbol_1based;
+use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
+use crate::lsp::readiness::{LoadedAnswer, QueryScope};
 use crate::lsp::settle::DiagnosticsTarget;
+use crate::lsp::uri::strip_windows_verbatim_prefix;
+
+/// Time granted to a server to list the symbols of a document before its text is searched.
+const SYMBOL_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
 
 /// Active workspace snapshot reported by `daemon/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +32,9 @@ pub struct ActiveWorkspaceInfo {
     pub manifest_root: String,
     pub language: String,
     pub preset: String,
+    /// Executable of the language server.
+    #[serde(default)]
+    pub server_path: String,
     pub readiness: String,
     pub pid: Option<u32>,
     pub rss_bytes: Option<u64>,
@@ -61,10 +71,10 @@ impl DaemonState {
                 self.request_shutdown();
                 Ok(json!({ "stopping": true }))
             }
-            "lsp/check" => self.rpc_check(&req.params).await,
-            "lsp/impact" => self.rpc_impact(&req.params).await,
-            "lsp/context" => self.rpc_context(&req.params).await,
-            "lsp/outline" => self.rpc_outline(&req.params).await,
+            "lsp/check" => self.rpc_check(req).await,
+            "lsp/impact" => self.rpc_impact(req).await,
+            "lsp/context" => self.rpc_context(req).await,
+            "lsp/outline" => self.rpc_outline(req).await,
             other => Err(DaemonError::UnknownMethod(other.to_string()).into()),
         }
     }
@@ -83,6 +93,10 @@ impl DaemonState {
                     manifest_root: key.manifest_root.display().to_string(),
                     language: key.language.config_key().to_string(),
                     preset: session.preset_id.clone(),
+                    server_path: strip_windows_verbatim_prefix(
+                        &session.executable.to_string_lossy(),
+                    )
+                    .to_string(),
                     readiness: format!("{:?}", session.client.readiness()).to_lowercase(),
                     pid,
                     rss_bytes: pid.and_then(process_rss_bytes),
@@ -105,8 +119,9 @@ impl DaemonState {
         })
     }
 
-    async fn rpc_check(&self, params: &Value) -> Result<Value> {
-        let workspace_wide = params
+    async fn rpc_check(&self, req: &IpcRequest) -> Result<Value> {
+        let workspace_wide = req
+            .params
             .get("workspace_wide")
             .and_then(Value::as_bool)
             .unwrap_or(false);
@@ -115,7 +130,7 @@ impl DaemonState {
             uri,
             snapshot,
             ..
-        } = self.sync_requested_file(params).await?;
+        } = self.sync_requested_file(req).await?;
 
         let target = DiagnosticsTarget {
             uri: &uri,
@@ -124,9 +139,8 @@ impl DaemonState {
             sent_at: snapshot.sent_at,
             workspace_wide,
         };
-        let indexing = client
-            .settle_diagnostics(&target, &self.config.diagnostics_wait)
-            .await?;
+        let wait = self.config.wait_limits.for_diagnostics(client.language());
+        let indexing = client.settle_diagnostics(&target, &wait).await?;
 
         let target_uri = (!workspace_wide).then_some(uri.as_str());
         let mut summary = client
@@ -137,72 +151,187 @@ impl DaemonState {
         Ok(serde_json::to_value(summary)?)
     }
 
-    async fn rpc_impact(&self, params: &Value) -> Result<Value> {
+    async fn rpc_impact(&self, req: &IpcRequest) -> Result<Value> {
+        let params = &req.params;
         let symbol = required_str_param(params, "symbol")?;
-        let mut document = self.sync_requested_file(params).await?;
-        let pos = locate_requested_symbol(params, symbol, &document.take_text()?)?;
-
-        let refs = document.client.references(&document.uri, pos, true).await?;
-        Ok(json!({
-            "uri": document.uri,
-            "symbol": symbol,
-            "position": pos,
-            "references": refs
-        }))
-    }
-
-    async fn rpc_context(&self, params: &Value) -> Result<Value> {
-        let symbol = required_str_param(params, "symbol")?;
-        let mut document = self.sync_requested_file(params).await?;
-        let pos = locate_requested_symbol(params, symbol, &document.take_text()?)?;
+        let mut document = self.sync_requested_file(req).await?;
+        let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
         let SyncedDocument { client, uri, .. } = document;
-        let hover = null_unless_exited(client.hover(&uri, pos).await)?;
-        let definition = null_unless_exited(client.definition(&uri, pos).await)?;
+        let answer = client
+            .answer_when_loaded(QueryScope::Project, self.cold_start(&client), || async {
+                let found = requested.locate(&client, &uri).await?;
+                let references = client.references(&uri, found.at.position(), true).await;
+                Ok(json!({ "found": found_json(&found), "references": references? }))
+            })
+            .await?;
+        requested.respond(&uri, answer, &["references"])
+    }
+
+    async fn rpc_context(&self, req: &IpcRequest) -> Result<Value> {
+        let params = &req.params;
+        let symbol = required_str_param(params, "symbol")?;
+        let mut document = self.sync_requested_file(req).await?;
+        let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
+
+        let SyncedDocument { client, uri, .. } = document;
+        let answer = client
+            .answer_when_loaded(QueryScope::File, self.cold_start(&client), || async {
+                let found = requested.locate(&client, &uri).await?;
+                let pos = found.at.position();
+                Ok(json!({
+                    "found": found_json(&found),
+                    "hover": null_unless_exited(client.hover(&uri, pos).await)?,
+                    "definition": null_unless_exited(client.definition(&uri, pos).await)?
+                }))
+            })
+            .await?;
+        requested.respond(&uri, answer, &["hover", "definition"])
+    }
+
+    async fn rpc_outline(&self, req: &IpcRequest) -> Result<Value> {
+        let SyncedDocument { client, uri, .. } = self.sync_requested_file(req).await?;
+        let symbols = self.document_symbols(&client, &uri).await?;
         Ok(json!({
             "uri": uri,
-            "symbol": symbol,
-            "position": pos,
-            "hover": hover,
-            "definition": definition
+            "symbols": symbols.value,
+            "indexing": symbols.indexing
         }))
     }
 
-    async fn rpc_outline(&self, params: &Value) -> Result<Value> {
-        let SyncedDocument { client, uri, .. } = self.sync_requested_file(params).await?;
-        let symbols = client.document_symbol(&uri).await?;
-        Ok(json!({
-            "uri": uri,
-            "symbols": symbols
-        }))
+    /// Requests the symbols of a document.
+    ///
+    /// They only depend on its text, so they are normally available at once. While loading a
+    /// project, however, servers may not know the file for a moment and report nothing.
+    async fn document_symbols(&self, client: &LspClient, uri: &str) -> Result<LoadedAnswer> {
+        let before = client.progress();
+        let first = client.document_symbol(uri).await;
+        if first.as_ref().is_ok_and(has_entries) {
+            return first.map(|value| LoadedAnswer {
+                value,
+                indexing: false,
+            });
+        }
+        let steady = !before.is_loading(QueryScope::File)
+            && client.progress().generation() == before.generation();
+        if steady || matches!(first, Err(FastLspError::ServerExited(_))) {
+            return first.map(|value| LoadedAnswer {
+                value,
+                indexing: false,
+            });
+        }
+        client
+            .answer_when_loaded(QueryScope::File, self.cold_start(client), || {
+                client.document_symbol(uri)
+            })
+            .await
+    }
+
+    /// Returns how long a request may wait for `client` to load its project.
+    fn cold_start(&self, client: &LspClient) -> Duration {
+        self.config.wait_limits.cold_start(client.language())
     }
 
     /// Syncs the file named by the `file` and `workspace_root` parameters.
-    async fn sync_requested_file(&self, params: &Value) -> Result<SyncedDocument> {
-        let file = required_str_param(params, "file")?;
-        let workspace_root = optional_path_param(params, "workspace_root");
-        self.ensure_synced_file(Path::new(file), workspace_root.as_deref())
-            .await
+    async fn sync_requested_file(&self, req: &IpcRequest) -> Result<SyncedDocument> {
+        let file = required_str_param(&req.params, "file")?;
+        let workspace_root = optional_path_param(&req.params, "workspace_root");
+        self.ensure_synced_file(
+            Path::new(file),
+            workspace_root.as_deref(),
+            req.client_path.as_deref(),
+        )
+        .await
     }
 }
 
-/// Finds `symbol` in `text`, honoring the optional one-based `line_hint` parameter.
-fn locate_requested_symbol(params: &Value, symbol: &str, text: &str) -> Result<Position> {
-    let line_hint = params
-        .get("line_hint")
-        .or_else(|| params.get("line"))
-        .and_then(Value::as_u64)
-        .map(|v| v as u32);
-    let located = locate_symbol_1based(text, symbol, line_hint).ok_or_else(|| {
-        FastLspError::SymbolNotFound {
-            symbol: symbol.to_string(),
-            file: params["file"].as_str().unwrap_or_default().to_string(),
+fn has_entries(value: &Value) -> bool {
+    value.as_array().is_some_and(|entries| !entries.is_empty())
+}
+
+/// Symbol named by the parameters of a request.
+struct RequestedSymbol<'a> {
+    name: &'a str,
+    file: &'a str,
+    /// Zero-based.
+    line_hint: Option<u32>,
+    language: Language,
+    text: String,
+}
+
+impl<'a> RequestedSymbol<'a> {
+    /// Fails right away if the document cannot contain the symbol.
+    fn new(params: &'a Value, name: &'a str, text: String) -> Result<Self> {
+        let file = required_str_param(params, "file")?;
+        let line_hint = params
+            .get("line_hint")
+            .or_else(|| params.get("line"))
+            .and_then(Value::as_u64)
+            .map(|line| u32::try_from(line).unwrap_or(u32::MAX).saturating_sub(1));
+        let requested = Self {
+            name,
+            file,
+            line_hint,
+            language: Language::from_path(Path::new(file))?,
+            text,
+        };
+        if is_mentioned(&requested.text, name) {
+            Ok(requested)
+        } else {
+            Err(requested.not_found())
         }
-    })?;
-    Ok(Position {
-        line: located.line,
-        character: located.utf16_col,
-    })
+    }
+
+    /// Looks the symbol up among those of the document, or else in its text.
+    async fn locate(&self, client: &LspClient, uri: &str) -> Result<ResolvedSymbol> {
+        let lookup = tokio::time::timeout(SYMBOL_LOOKUP_LIMIT, client.document_symbol(uri));
+        let symbols = match lookup.await {
+            Ok(symbols) => null_unless_exited(symbols)?,
+            Err(_) => Value::Null,
+        };
+        self.resolve(&symbols)
+    }
+
+    fn resolve(&self, document_symbols: &Value) -> Result<ResolvedSymbol> {
+        resolve_symbol(
+            &self.text,
+            self.name,
+            self.line_hint,
+            self.language,
+            document_symbols,
+        )
+        .ok_or_else(|| self.not_found())
+    }
+
+    fn not_found(&self) -> FastLspError {
+        FastLspError::SymbolNotFound {
+            symbol: self.name.to_string(),
+            file: self.file.to_string(),
+        }
+    }
+
+    /// Creates the response from the `fields` of `answer` and the symbol it is about.
+    fn respond(&self, uri: &str, answer: LoadedAnswer, fields: &[&str]) -> Result<Value> {
+        let found = match answer.value.get("found") {
+            Some(found) => found.clone(),
+            // The server is too busy to answer anything.
+            None => found_json(&self.resolve(&Value::Null)?),
+        };
+        let mut response = json!({
+            "uri": uri,
+            "symbol": found["name"],
+            "position": found["position"],
+            "indexing": answer.indexing
+        });
+        for &field in fields {
+            response[field] = answer.value[field].clone();
+        }
+        Ok(response)
+    }
+}
+
+fn found_json(found: &ResolvedSymbol) -> Value {
+    json!({ "name": found.name, "position": found.at.position() })
 }
 
 /// Treats a failed optional lookup as absent, but reports the death of the server so the
@@ -244,6 +373,7 @@ mod tests {
                 id: 7,
                 method: method.to_string(),
                 params,
+                client_path: None,
             };
             let state = Arc::clone(&state);
             async move { serde_json::to_value(state.handle_rpc(request).await).unwrap() }
@@ -274,10 +404,12 @@ mod tests {
     #[test]
     fn missing_symbols_keep_their_message() {
         let params = json!({ "file": "a.rs" });
-        let err = locate_requested_symbol(&params, "missing", "fn main() {}").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "protocol error: symbol 'missing' not found in a.rs"
-        );
+        let request = |text: &str| RequestedSymbol::new(&params, "missing", text.to_string());
+        let expected = "protocol error: symbol 'missing' not found in a.rs";
+        let err = request("fn main() {}").err().expect("not mentioned");
+        assert_eq!(err.to_string(), expected);
+        let requested = request("fn main() {} // missing").expect("mentioned");
+        let err = requested.resolve(&Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), expected);
     }
 }

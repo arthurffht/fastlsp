@@ -81,6 +81,11 @@ impl DaemonConnection {
             id: self.last_id,
             method: method.to_string(),
             params: params.clone(),
+            // Only requests on files may have to start a language server.
+            client_path: method
+                .starts_with("lsp/")
+                .then(|| std::env::var("PATH").ok())
+                .flatten(),
         };
         write_frame(&mut self.stream, &request).await?;
         let response: IpcResponse = read_frame(&mut self.stream)
@@ -230,6 +235,7 @@ async fn execute_in_process_fallback(method: &str, params: Value) -> Result<Valu
             id: 1,
             method: method.to_string(),
             params,
+            client_path: None,
         })
         .await;
     state.shutdown_all_sessions().await;

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::sync::DEFAULT_MAX_OPEN_DOCUMENTS;
-use crate::lsp::settle::DiagnosticsWait;
+use crate::lsp::settle::WaitLimits;
 
 /// Environment variable overriding the idle eviction and daemon shutdown timeout in seconds.
 pub const IDLE_TIMEOUT_ENV_VAR: &str = "FASTLSP_IDLE_TIMEOUT_SECS";
@@ -27,6 +27,22 @@ pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_
 
 /// Default per-child language server RSS watchdog threshold (2 GiB).
 pub const DEFAULT_MAX_CHILD_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Environment variable overriding how many seconds requests wait for a language server to
+/// load a project.
+pub const INDEXING_TIMEOUT_ENV_VAR: &str = "FASTLSP_INDEXING_TIMEOUT_SECS";
+
+/// Maximum time requests can be made to wait for a language server to load a project.
+pub const MAX_INDEXING_TIMEOUT_SECS: u64 = 10 * 60;
+
+/// Parses and clamps an optional `FASTLSP_INDEXING_TIMEOUT_SECS` value. Missing or invalid
+/// values stand for the default of each language.
+pub fn parse_indexing_timeout_secs(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw?.trim().parse::<u64>().ok()?;
+    Some(Duration::from_secs(
+        secs.clamp(1, MAX_INDEXING_TIMEOUT_SECS),
+    ))
+}
 
 /// Parses and clamps an optional `FASTLSP_IDLE_TIMEOUT_SECS` value into a safe `Duration`.
 ///
@@ -57,7 +73,7 @@ pub struct DaemonConfig {
     pub idle_ttl: Duration,
     pub max_child_rss_bytes: u64,
     pub log_dir: PathBuf,
-    pub diagnostics_wait: DiagnosticsWait,
+    pub wait_limits: WaitLimits,
 }
 
 impl Default for DaemonConfig {
@@ -68,7 +84,12 @@ impl Default for DaemonConfig {
             idle_ttl: resolve_idle_timeout_from_env(),
             max_child_rss_bytes: DEFAULT_MAX_CHILD_RSS_BYTES,
             log_dir: default_log_dir(),
-            diagnostics_wait: DiagnosticsWait::default(),
+            wait_limits: WaitLimits {
+                cold_start: parse_indexing_timeout_secs(
+                    std::env::var(INDEXING_TIMEOUT_ENV_VAR).ok().as_deref(),
+                ),
+                ..WaitLimits::default()
+            },
         }
     }
 }
@@ -76,6 +97,23 @@ impl Default for DaemonConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexing_timeout_env_is_optional_and_clamped() {
+        for invalid in [None, Some(""), Some("soon"), Some("-1")] {
+            assert_eq!(parse_indexing_timeout_secs(invalid), None);
+        }
+        for (raw, secs) in [
+            ("0", 1),
+            (" 45 ", 45),
+            ("9999999", MAX_INDEXING_TIMEOUT_SECS),
+        ] {
+            assert_eq!(
+                parse_indexing_timeout_secs(Some(raw)),
+                Some(Duration::from_secs(secs))
+            );
+        }
+    }
 
     #[test]
     fn idle_timeout_env_parsing_defaults_and_clamps() {

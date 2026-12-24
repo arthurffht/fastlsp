@@ -25,9 +25,10 @@ use self::pool::SessionPool;
 use crate::daemon::logger::FileLogger;
 
 pub use self::config::{
-    parse_idle_timeout_secs, resolve_idle_timeout_from_env, DaemonConfig,
-    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL, DEFAULT_MAX_CHILD_RSS_BYTES,
-    DEFAULT_MAX_WORKSPACES, IDLE_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS,
+    parse_idle_timeout_secs, parse_indexing_timeout_secs, resolve_idle_timeout_from_env,
+    DaemonConfig, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL, DEFAULT_MAX_CHILD_RSS_BYTES,
+    DEFAULT_MAX_WORKSPACES, IDLE_TIMEOUT_ENV_VAR, INDEXING_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS,
+    MAX_INDEXING_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS,
 };
 pub use self::documents::confine_daemon_file_path;
 pub use self::handlers::ActiveWorkspaceInfo;

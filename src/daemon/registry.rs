@@ -1,13 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item};
 
-use crate::daemon::root::{canonicalize_best_effort, Language};
+use crate::daemon::root::{canonicalize_best_effort, enclosing_checkout, language_root, Language};
 use crate::error::{FastLspError, Result};
+use crate::lsp::uri::strip_windows_verbatim_prefix;
 
 /// Built-in trusted language server preset definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,7 +310,7 @@ fn verify_allowlisted_binary(candidate: &Path, global: &GlobalConfig) -> Result<
 fn normalize_for_allowlist(path: &Path) -> String {
     let canonical = canonicalize_best_effort(path);
     let raw = canonical.to_string_lossy();
-    let stripped = crate::lsp::uri::strip_windows_verbatim_prefix(&raw).replace('\\', "/");
+    let stripped = strip_windows_verbatim_prefix(&raw).replace('\\', "/");
     #[cfg(windows)]
     {
         stripped.to_ascii_lowercase()
@@ -326,9 +328,20 @@ pub struct ResolvedServer {
     pub executable: PathBuf,
     pub args: Vec<String>,
     pub source: ResolutionSource,
+    /// `PATH` to start the server with, or `None` to pass on the one of this process.
+    #[serde(skip)]
+    pub path_env: Option<OsString>,
 }
 
 impl ResolvedServer {
+    /// Returns the built-in preset this server belongs to, judging allowlisted binaries by
+    /// their file name.
+    pub fn known_preset_id(&self) -> Option<&'static str> {
+        preset_by_id(&self.preset_id)
+            .or_else(|| preset_by_binary(&self.executable))
+            .map(|preset| preset.id)
+    }
+
     /// Returns the program and arguments to start this server with.
     ///
     /// npm installs servers on Windows as `.cmd` launchers, which only `cmd.exe` can run.
@@ -338,7 +351,9 @@ impl ResolvedServer {
     /// and refuses those it cannot pass on safely.
     pub fn launch_command(&self) -> (PathBuf, Vec<String>) {
         #[cfg(windows)]
-        if let Some((node, script)) = resolve_npm_launcher(&self.executable) {
+        if let Some((node, script)) =
+            resolve_npm_launcher(&self.executable, self.path_env.as_deref())
+        {
             let mut args = vec![script.to_string_lossy().into_owned()];
             args.extend(self.args.iter().cloned());
             return (node, args);
@@ -349,25 +364,27 @@ impl ResolvedServer {
 
 /// Resolves an npm `.cmd` launcher to its `node` executable and entry script.
 #[cfg(windows)]
-fn resolve_npm_launcher(launcher: &Path) -> Option<(PathBuf, PathBuf)> {
+fn resolve_npm_launcher(launcher: &Path, path_env: Option<&OsStr>) -> Option<(PathBuf, PathBuf)> {
     if !has_batch_extension(launcher) {
         return None;
     }
     // Neither `node` nor the batch parser accepts extended-length paths.
-    let launcher = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
-        launcher.to_str()?,
-    ));
+    let launcher = PathBuf::from(strip_windows_verbatim_prefix(launcher.to_str()?));
     let dir = launcher.parent()?;
     let script = dir.join(parse_npm_launcher(&fs::read_to_string(&launcher).ok()?)?);
     if !script.is_file() {
         return None;
     }
+    let path_env = path_env
+        .map(OsStr::to_os_string)
+        .or_else(|| env::var_os("PATH"))
+        .unwrap_or_default();
     // Launchers prefer a `node` next to them over the one in `PATH`.
     let node = Some(dir.join("node.exe"))
         .filter(|local| local.is_file())
         .or_else(|| {
-            resolve_all_in_path("node")
-                .into_iter()
+            env::split_paths(&path_env)
+                .filter_map(|dir| find_executable_in_dir(&dir, "node"))
                 .find(|node| !has_batch_extension(node))
         })?;
     Some((node, script))
@@ -423,133 +440,236 @@ fn parse_npm_launcher(contents: &str) -> Option<&str> {
 pub enum ResolutionSource {
     WorkspaceVenv,
     WorkspaceNodeModules,
+    /// `PATH` of the client that sent the request, but not that of the daemon.
+    ClientPath,
     SystemPath,
     AllowlistedConfig,
 }
 
+impl ResolutionSource {
+    /// Returns the name used in logs and reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkspaceVenv => "workspace virtual environment",
+            Self::WorkspaceNodeModules => "workspace node_modules",
+            Self::ClientPath => "client PATH",
+            Self::SystemPath => "PATH",
+            Self::AllowlistedConfig => "allowlisted in config",
+        }
+    }
+}
+
+/// Directories outside the workspace to look for executables in, best first.
+///
+/// The daemon keeps the `PATH` of whichever process happened to start it, so it searches the
+/// `PATH` of the requesting client before its own.
+#[derive(Debug, Clone, Default)]
+pub struct SearchPath {
+    dirs: Vec<(PathBuf, ResolutionSource)>,
+}
+
+impl SearchPath {
+    /// Uses `client_path`, if any, followed by the `PATH` of this process.
+    pub fn from_env(client_path: Option<&str>) -> Self {
+        Self::new(client_path, env::var_os("PATH").as_deref())
+    }
+
+    fn new(client_path: Option<&str>, own_path: Option<&OsStr>) -> Self {
+        // Relative entries refer to a working directory that the daemon does not share.
+        let split = |path: Option<&OsStr>| -> Vec<PathBuf> {
+            env::split_paths(path.unwrap_or_default())
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        };
+        let own = split(own_path);
+        let mut dirs: Vec<(PathBuf, ResolutionSource)> = Vec::new();
+        for dir in split(client_path.map(OsStr::new)) {
+            let source = if own.contains(&dir) {
+                ResolutionSource::SystemPath
+            } else {
+                ResolutionSource::ClientPath
+            };
+            dirs.push((dir, source));
+        }
+        dirs.extend(
+            own.into_iter()
+                .map(|dir| (dir, ResolutionSource::SystemPath)),
+        );
+        let mut seen = HashSet::new();
+        dirs.retain(|(dir, _)| seen.insert(dir.clone()));
+        Self { dirs }
+    }
+}
+
+/// Returns the existing directories of `workspace_root` and the directories around it that
+/// may hold a server for `language`, closest first.
+///
+/// The search goes up to the root of the git checkout, so that a package of a monorepo finds
+/// tools installed for the whole repository.
+fn workspace_tool_dirs(
+    language: Language,
+    workspace_root: &Path,
+) -> Vec<(PathBuf, ResolutionSource)> {
+    // Native layout first. The other one occurs too, e.g. `bin` with MSYS2 on Windows.
+    const VENV_BIN_DIRS: [&str; 2] = if cfg!(windows) {
+        ["Scripts", "bin"]
+    } else {
+        ["bin", "Scripts"]
+    };
+    let checkout_depth = enclosing_checkout(workspace_root)
+        .and_then(|checkout| workspace_root.strip_prefix(checkout).ok())
+        .map_or(0, |inner| inner.components().count());
+    let enclosing = |min_levels: usize| {
+        workspace_root
+            .ancestors()
+            .take(min_levels.max(checkout_depth + 1))
+    };
+
+    let mut dirs = Vec::new();
+    if language == Language::Python {
+        for dir in enclosing(1) {
+            for venv in [".venv", "venv", ".conda"] {
+                for bin in VENV_BIN_DIRS {
+                    dirs.push((dir.join(venv).join(bin), ResolutionSource::WorkspaceVenv));
+                }
+            }
+        }
+    }
+    // Pyright is an npm package as well.
+    if matches!(
+        language,
+        Language::Python | Language::TypeScript | Language::JavaScript
+    ) {
+        let min_levels = if language == Language::Python { 1 } else { 4 };
+        for dir in enclosing(min_levels) {
+            let bin = dir.join("node_modules").join(".bin");
+            dirs.push((bin, ResolutionSource::WorkspaceNodeModules));
+        }
+    }
+    dirs.retain(|(dir, _)| dir.is_dir());
+    dirs
+}
+
+/// Joins all searched directories into the `PATH` for a server.
+///
+/// Servers start tools of their own: a launcher script needs `node`, and Pyright asks the
+/// first `python` for the installed packages.
+fn join_search_path(
+    tool_dirs: &[(PathBuf, ResolutionSource)],
+    search: &SearchPath,
+) -> Option<OsString> {
+    let mut seen = HashSet::new();
+    let dirs = tool_dirs
+        .iter()
+        .chain(&search.dirs)
+        // Many programs cannot handle extended-length paths.
+        .map(|(dir, _)| match dir.to_str() {
+            Some(dir) => PathBuf::from(strip_windows_verbatim_prefix(dir)),
+            None => dir.clone(),
+        })
+        .filter(|dir| seen.insert(dir.clone()));
+    env::join_paths(dirs).ok()
+}
+
 /// Resolves the best available language server executable for `language` within `workspace_root`.
+///
+/// Servers installed in the workspace take priority over those in `search`.
 pub fn resolve_server(
     language: Language,
     workspace_root: &Path,
     global: &GlobalConfig,
     repo: Option<&RepoConfig>,
+    search: &SearchPath,
 ) -> Result<ResolvedServer> {
     let lang_key = language.config_key();
+    let tool_dirs = workspace_tool_dirs(language, workspace_root);
+    let found = |(preset_id, executable, args, source): (&str, PathBuf, Vec<String>, _)| {
+        Ok(ResolvedServer {
+            preset_id: preset_id.to_string(),
+            executable,
+            args,
+            source,
+            path_env: join_search_path(&tool_dirs, search),
+        })
+    };
+    let found_preset = |preset: &ServerPreset, (executable, source)| {
+        found((preset.id, executable, preset.owned_default_args(), source))
+    };
+    let locate = |preset: &ServerPreset| {
+        locate_binary(preset, &tool_dirs).or_else(|| locate_binary(preset, &search.dirs))
+    };
 
     // 1. Honor validated repository config first (preset or user-allowlisted binary).
-    if let Some(repo_cfg) = repo {
-        if let Some(selection) = repo_cfg.servers.get(lang_key) {
-            match selection {
-                RepoServerSelection::AllowlistedBinary(path) => {
-                    // Known servers do not speak LSP over stdio without their usual flags,
-                    // and a repository must not be able to supply any itself.
-                    let args = preset_by_binary(path)
-                        .map(ServerPreset::owned_default_args)
-                        .unwrap_or_default();
-                    return Ok(ResolvedServer {
-                        preset_id: "custom-allowlisted".to_string(),
-                        executable: path.clone(),
-                        args,
-                        source: ResolutionSource::AllowlistedConfig,
-                    });
-                }
-                RepoServerSelection::Preset(preset_id) => {
-                    if let Some(preset) = preset_by_id(preset_id) {
-                        if let Some(found) = locate_preset_binary(preset, language, workspace_root)
-                        {
-                            return Ok(found);
-                        }
-                        return Err(FastLspError::ServerNotFound {
-                            language: lang_key.to_string(),
-                            tried: vec![preset.binary_name.to_string()],
-                        });
-                    }
-                }
+    match repo.and_then(|repo| repo.servers.get(lang_key)) {
+        Some(RepoServerSelection::AllowlistedBinary(path)) => {
+            // Known servers do not speak LSP over stdio without their usual flags,
+            // and a repository must not be able to supply any itself.
+            let args = preset_by_binary(path)
+                .map(ServerPreset::owned_default_args)
+                .unwrap_or_default();
+            return found((
+                "custom-allowlisted",
+                path.clone(),
+                args,
+                ResolutionSource::AllowlistedConfig,
+            ));
+        }
+        Some(RepoServerSelection::Preset(preset_id)) => {
+            if let Some(preset) = preset_by_id(preset_id) {
+                return match locate(preset) {
+                    Some(location) => found_preset(preset, location),
+                    None => Err(FastLspError::ServerNotFound {
+                        language: lang_key.to_string(),
+                        tried: vec![preset.binary_name.to_string()],
+                    }),
+                };
             }
         }
+        None => {}
     }
 
-    // 2. Build ordered preset list honoring user global preference.
-    let mut presets = presets_for_language(language);
-    if let Some(preferred) = global.preferred_presets.get(lang_key) {
-        if let Some(pos) = presets.iter().position(|p| p.id == preferred) {
-            let p = presets.remove(pos);
-            presets.insert(0, p);
+    // 2. The server the user prefers, wherever it is installed.
+    let presets = presets_for_language(language);
+    let preferred = global
+        .preferred_presets
+        .get(lang_key)
+        .and_then(|id| presets.iter().find(|preset| preset.id == id));
+    if let Some(preset) = preferred {
+        if let Some(location) = locate(preset) {
+            return found_preset(preset, location);
         }
     }
 
-    let mut tried = Vec::new();
-    for preset in presets {
-        tried.push(preset.binary_name.to_string());
-        if let Some(found) = locate_preset_binary(preset, language, workspace_root) {
-            return Ok(found);
+    // 3. Any server of the workspace before any other one.
+    for dirs in [&tool_dirs, &search.dirs] {
+        for preset in &presets {
+            if let Some(location) = locate_binary(preset, dirs) {
+                return found_preset(preset, location);
+            }
         }
     }
 
     Err(FastLspError::ServerNotFound {
         language: lang_key.to_string(),
-        tried,
+        tried: presets
+            .iter()
+            .map(|preset| preset.binary_name.to_string())
+            .collect(),
     })
 }
 
-fn locate_preset_binary(
+/// Finds the first working binary of `preset` in `dirs`, using native `PATHEXT` resolution
+/// on Windows (no `cmd /c`).
+fn locate_binary(
     preset: &ServerPreset,
-    language: Language,
-    workspace_root: &Path,
-) -> Option<ResolvedServer> {
-    let args = preset.owned_default_args();
-
-    // Workspace-local discovery first (`.venv` for Python, `node_modules/.bin` for TS/JS).
-    match language {
-        Language::Python => {
-            for venv_name in [".venv", "venv"] {
-                let bin_dir = if cfg!(windows) {
-                    workspace_root.join(venv_name).join("Scripts")
-                } else {
-                    workspace_root.join(venv_name).join("bin")
-                };
-                if let Some(exe) = find_executable_in_dir(&bin_dir, preset.binary_name) {
-                    return Some(ResolvedServer {
-                        preset_id: preset.id.to_string(),
-                        executable: exe,
-                        args,
-                        source: ResolutionSource::WorkspaceVenv,
-                    });
-                }
-            }
-        }
-        Language::TypeScript | Language::JavaScript => {
-            for ancestor in workspace_root.ancestors().take(4) {
-                let nm_bin = ancestor.join("node_modules").join(".bin");
-                if let Some(exe) = find_executable_in_dir(&nm_bin, preset.binary_name) {
-                    return Some(ResolvedServer {
-                        preset_id: preset.id.to_string(),
-                        executable: exe,
-                        args,
-                        source: ResolutionSource::WorkspaceNodeModules,
-                    });
-                }
-            }
-        }
-        Language::Rust | Language::Go => {}
-    }
-
-    // Fallback to system PATH using native PATHEXT resolution (no `cmd /c`).
-    // Scan every PATH entry so a broken rustup proxy earlier in PATH does not
-    // shadow a working `rust-analyzer` binary later in PATH.
-    for exe in resolve_all_in_path(preset.binary_name) {
-        if preset.id == "rust-analyzer" && !is_runnable_rust_analyzer(&exe) {
-            continue;
-        }
-        return Some(ResolvedServer {
-            preset_id: preset.id.to_string(),
-            executable: exe,
-            args,
-            source: ResolutionSource::SystemPath,
-        });
-    }
-
-    None
+    dirs: &[(PathBuf, ResolutionSource)],
+) -> Option<(PathBuf, ResolutionSource)> {
+    dirs.iter()
+        .filter_map(|(dir, source)| {
+            Some((find_executable_in_dir(dir, preset.binary_name)?, *source))
+        })
+        // A broken rustup proxy must not shadow a working binary later in `PATH`.
+        .find(|(exe, _)| preset.id != "rust-analyzer" || is_runnable_rust_analyzer(exe))
 }
 
 /// Verifies that a discovered `rust-analyzer` executable is genuinely installed
@@ -662,14 +782,18 @@ pub struct ServerDetection {
     pub source: Option<ResolutionSource>,
 }
 
-/// Scans all built-in presets against `workspace_root` (optional) and system `PATH`.
-pub fn detect_installed_servers(workspace_root: Option<&Path>) -> Vec<ServerDetection> {
-    let fallback_root = workspace_root.unwrap_or_else(|| Path::new("."));
+/// Looks for all built-in presets the way the daemon does for files in `dir`: in the
+/// workspace around it, and then on the `PATH` of this process.
+pub fn detect_installed_servers(dir: Option<&Path>) -> Vec<ServerDetection> {
+    let dir = dir.unwrap_or_else(|| Path::new("."));
+    let search = SearchPath::from_env(None);
     BUILTIN_PRESETS
         .iter()
         .map(|preset| {
             let primary_lang = preset.languages[0];
-            let found = locate_preset_binary(preset, primary_lang, fallback_root);
+            let tool_dirs = workspace_tool_dirs(primary_lang, &language_root(dir, primary_lang));
+            let found =
+                locate_binary(preset, &tool_dirs).or_else(|| locate_binary(preset, &search.dirs));
             ServerDetection {
                 preset_id: preset.id.to_string(),
                 binary_name: preset.binary_name.to_string(),
@@ -679,8 +803,8 @@ pub fn detect_installed_servers(workspace_root: Option<&Path>) -> Vec<ServerDete
                     .map(|l| l.display_name().to_string())
                     .collect(),
                 installed: found.is_some(),
-                resolved_path: found.as_ref().map(|r| r.executable.clone()),
-                source: found.map(|r| r.source),
+                source: found.as_ref().map(|(_, source)| *source),
+                resolved_path: found.map(|(exe, _)| exe),
             }
         })
         .collect()
@@ -780,6 +904,7 @@ preset = "evil-custom-lsp"
                 tmp.path(),
                 &GlobalConfig::default(),
                 Some(&repo),
+                &SearchPath::default(),
             )
             .unwrap()
         };
@@ -872,6 +997,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             executable: launcher.clone(),
             args: vec!["--stdio".to_string()],
             source: ResolutionSource::WorkspaceNodeModules,
+            path_env: None,
         };
 
         // Without the script the launcher is left alone and reports the problem itself.
@@ -891,34 +1017,182 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
         assert_eq!(args[1], "--stdio");
     }
 
-    #[test]
-    fn discovers_workspace_local_venv_and_node_modules_binaries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-
-        let venv_bin = if cfg!(windows) {
-            root.join(".venv").join("Scripts")
-        } else {
-            root.join(".venv").join("bin")
+    /// Creates an executable stub for `binary` as package managers install it.
+    fn install(dir: &Path, binary: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        // Virtual environments contain native executables, npm writes batch files.
+        let extension = match (cfg!(windows), dir.ends_with("node_modules/.bin")) {
+            (true, true) => ".cmd",
+            (true, false) => ".exe",
+            (false, _) => "",
         };
-        fs::create_dir_all(&venv_bin).unwrap();
-        let py_bin_name = if cfg!(windows) {
-            "basedpyright-langserver.exe"
-        } else {
-            "basedpyright-langserver"
-        };
-        let py_exe = venv_bin.join(py_bin_name);
-        fs::write(&py_exe, "stub").unwrap();
+        let path = dir.join(format!("{binary}{extension}"));
+        fs::write(&path, "stub").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&py_exe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+        path
+    }
 
-        let resolved =
-            resolve_server(Language::Python, root, &GlobalConfig::default(), None).unwrap();
-        assert_eq!(resolved.source, ResolutionSource::WorkspaceVenv);
-        assert_eq!(resolved.executable, py_exe);
+    fn resolve_in(language: Language, root: &Path, search: &SearchPath) -> Result<ResolvedServer> {
+        resolve_server(language, root, &GlobalConfig::default(), None, search)
+    }
+
+    fn joined(dirs: &[&Path]) -> String {
+        env::join_paths(dirs).unwrap().into_string().unwrap()
+    }
+
+    #[test]
+    fn python_servers_are_found_in_every_virtual_environment_layout() {
+        let native = if cfg!(windows) { "Scripts" } else { "bin" };
+        for venv in [".venv", "venv", ".conda"] {
+            for bin in ["Scripts", "bin"] {
+                for binary in ["basedpyright-langserver", "pyright-langserver"] {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let exe = install(&tmp.path().join(venv).join(bin), binary);
+                    let resolved =
+                        resolve_in(Language::Python, tmp.path(), &SearchPath::default()).unwrap();
+                    assert_eq!(resolved.executable, exe);
+                    assert_eq!(resolved.source, ResolutionSource::WorkspaceVenv);
+                    assert_eq!(resolved.args, ["--stdio"]);
+                }
+            }
+            // With both layouts present, the native one wins.
+            let tmp = tempfile::tempdir().unwrap();
+            let [_, _, expected] = ["Scripts", "bin", native]
+                .map(|bin| install(&tmp.path().join(venv).join(bin), "pyright-langserver"));
+            let resolved =
+                resolve_in(Language::Python, tmp.path(), &SearchPath::default()).unwrap();
+            assert_eq!(resolved.executable, expected);
+        }
+    }
+
+    #[test]
+    fn npm_servers_are_found_in_node_modules() {
+        for (language, binary) in [
+            (Language::TypeScript, "vtsls"),
+            (Language::JavaScript, "typescript-language-server"),
+            (Language::Python, "pyright-langserver"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let exe = install(&tmp.path().join("node_modules").join(".bin"), binary);
+            let resolved = resolve_in(language, tmp.path(), &SearchPath::default()).unwrap();
+            assert_eq!(resolved.executable, exe);
+            assert_eq!(resolved.source, ResolutionSource::WorkspaceNodeModules);
+        }
+    }
+
+    #[test]
+    fn packages_find_tools_of_their_repository_but_not_beyond() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let package = repo.join("services").join("group").join("deep").join("api");
+        fs::create_dir_all(&package).unwrap();
+        install(&tmp.path().join(".venv").join("bin"), "pyright-langserver");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let find = || resolve_in(Language::Python, &package, &SearchPath::default());
+        assert!(matches!(find(), Err(FastLspError::ServerNotFound { .. })));
+
+        let shared = install(&repo.join(".venv").join("bin"), "pyright-langserver");
+        assert_eq!(find().unwrap().executable, shared);
+        let own = install(&package.join("venv").join("bin"), "pyright-langserver");
+        assert_eq!(find().unwrap().executable, own);
+
+        // Doctor starts from any directory of the workspace.
+        fs::write(package.join("pyproject.toml"), "").unwrap();
+        let source = package.join("src");
+        fs::create_dir_all(&source).unwrap();
+        let detected = detect_installed_servers(Some(&source));
+        let pyright = detected.iter().find(|s| s.preset_id == "pyright").unwrap();
+        assert_eq!(pyright.resolved_path.as_ref(), Some(&own));
+        assert_eq!(pyright.source, Some(ResolutionSource::WorkspaceVenv));
+    }
+
+    #[test]
+    fn workspace_comes_before_client_path_and_client_path_before_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [root, client, own] = ["root", "client", "own"].map(|name| tmp.path().join(name));
+        for dir in [&root, &client, &own] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let search = SearchPath::new(
+            Some(&joined(&[Path::new("relative"), &client])),
+            Some(own.as_os_str()),
+        );
+        let resolve = || resolve_in(Language::Python, &root, &search);
+        assert!(resolve().is_err());
+
+        let in_own = install(&own, "basedpyright-langserver");
+        let resolved = resolve().unwrap();
+        assert_eq!(resolved.executable, in_own);
+        assert_eq!(resolved.source, ResolutionSource::SystemPath);
+
+        let in_client = install(&client, "basedpyright-langserver");
+        let resolved = resolve().unwrap();
+        assert_eq!(resolved.executable, in_client);
+        assert_eq!(resolved.source, ResolutionSource::ClientPath);
+
+        // Even a less preferred server of the workspace beats any other.
+        let bin = root.join(".venv").join("bin");
+        let in_root = install(&bin, "pyright-langserver");
+        let resolved = resolve().unwrap();
+        assert_eq!(resolved.executable, in_root);
+        assert_eq!(resolved.preset_id, "pyright");
+
+        // The server itself searches in the same order.
+        let path_env = resolved.path_env.unwrap();
+        assert_eq!(
+            env::split_paths(&path_env).collect::<Vec<_>>(),
+            [bin, client, own]
+        );
+
+        // Only an explicit preference of the user counts more.
+        let global = parse_global_config("[presets]\npython = \"basedpyright\"\n").unwrap();
+        let resolved = resolve_server(Language::Python, &root, &global, None, &search).unwrap();
+        assert_eq!(resolved.executable, in_client);
+    }
+
+    #[test]
+    fn directories_shared_with_the_client_are_searched_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+        let search = SearchPath::new(
+            Some(&joined(&[&b, &a, &b])),
+            Some(OsStr::new(&joined(&[&a]))),
+        );
+        assert_eq!(
+            search.dirs,
+            [
+                (b, ResolutionSource::ClientPath),
+                (a, ResolutionSource::SystemPath)
+            ]
+        );
+        assert!(SearchPath::new(None, None).dirs.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_uses_node_from_the_client_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("node_modules").join(".bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("typescript-language-server.cmd"), NPM_LAUNCHER).unwrap();
+        let package = root.join("node_modules").join("pyright");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("langserver.index.js"), "").unwrap();
+        let node_dir = tmp.path().join("portable node");
+        let node = install(&node_dir, "node");
+
+        let search = SearchPath::new(node_dir.to_str(), None);
+        let resolved = resolve_in(Language::TypeScript, &root, &search).unwrap();
+        assert_eq!(resolved.launch_command().0, node);
+        // Programs started by the server cannot handle extended-length paths.
+        let path_env = resolved.path_env.unwrap().into_string().unwrap();
+        assert!(!path_env.contains(r"\\?\"), "{path_env}");
+        assert!(path_env.contains("node_modules"), "{path_env}");
     }
 
     #[test]

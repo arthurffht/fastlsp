@@ -4,6 +4,36 @@ All notable changes to `fastlsp` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.7.0] - 2026-12-24
+
+### Added
+
+- `impact` starts with the number of references per file and accepts `--summary-only`, `--path-filter`, `--exclude`, `--limit` and `--offset`. The MCP tool has the same options.
+- `impact` ends with a note when the nearest `tsconfig.json` has an empty `files` list or project references next to other `tsconfig.*.json` files, because references in the files of those configurations may be missing. The note names them, and JSON output contains it in `notes`.
+- `check`, `impact`, `context` and `outline` end with `[warning: language server still indexing — results may be incomplete; retry in a moment]` when the server did not finish loading the project in time. The CLI then exits with code 3, and JSON output contains `"indexing": true`.
+- `FASTLSP_INDEXING_TIMEOUT_SECS` sets how long requests wait for a server to load a project.
+- `daemon --status --json` reports the path of each running language server, and `doctor` tells where it found each server.
+
+### Changed
+
+- `impact` lists production code before documentation, tests, examples, benchmarks and third-party code.
+- `impact` and `context` look a symbol up among the document symbols of the language server before they search the text of the file. A symbol whose name only differs in case is found as well, and the output shows its actual name.
+- The first requests to a server wait until it has loaded the project: up to 30 seconds for Rust, 20 for Go and 15 for TypeScript, JavaScript and Python. Loading is followed through `$/progress`, the `quiescent` status of `rust-analyzer` and the source scan of Pyright. Requests to a loaded server do not wait.
+- `check` requests the diagnostics of `typescript-language-server` and `vtsls` directly from `tsserver`, and waits for the report of Pyright and BasedPyright on the current content of the file.
+- Reference searches may take up to 45 seconds instead of 20.
+- The descriptions of the MCP tools say when each one is a better choice than text search or a shell build. The schema of all four tools takes about 369 tokens.
+
+### Fixed
+
+- `impact` and `context` no longer pick a word in a comment or string when the name of the symbol also occurs there, which made `impact` report no references. Methods and properties of TypeScript and JavaScript classes and interfaces are recognized as declarations.
+- `impact` no longer returns no references, or only those of one file, while `rust-analyzer`, Pyright, BasedPyright, `vtsls` or `typescript-language-server` is still loading the project.
+- The first `check` of a TypeScript file no longer reports `No diagnostics.` when the server has only finished its syntax check.
+- `outline` no longer reports an empty file while the server is starting.
+- Language servers are found on the `PATH` of the client that sends a request, not only on that of the process that happened to start the daemon.
+- Servers installed at the root of a monorepo (`.venv`, `venv`, `.conda`, `node_modules/.bin`) are found from its packages, and `doctor` looks in the same places as the daemon.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

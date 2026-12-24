@@ -72,7 +72,15 @@ The hook prints a compact `[fastlsp]` block when the file has errors. It prints 
 | Rust | `rust-analyzer` | `Cargo.toml` |
 | Go | `gopls` | `go.mod` |
 
-fastlsp looks in the project's `.venv` or `venv` (Python) and `node_modules/.bin` (TypeScript, JavaScript) first, then on `PATH`. Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits.
+fastlsp looks for a server in this order:
+
+1. `.venv`, `venv` or `.conda` (Python) and `node_modules/.bin` (TypeScript, JavaScript) in the project, then in its parent directories up to the root of the git repository.
+2. The `PATH` of the CLI command or MCP server that sends the request.
+3. The `PATH` the daemon was started with.
+
+A server in the project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where.
+
+Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits.
 
 ### Global configuration
 
@@ -100,6 +108,33 @@ preset = "basedpyright"
 
 It can also set `binary` to an absolute path, but only one listed in your global `allowlisted_binaries`. Anything else is rejected. A binary named like a built-in server is started with that server's default arguments. [SECURITY.md](SECURITY.md#repository-configuration) explains why.
 
+## References
+
+`fastlsp impact <file> <symbol>` prints the number of references in each file, followed by the references themselves. Production code comes first. Files in directories such as `docs`, `docs_src`, `tests`, `examples`, `benches`, `fixtures`, `vendor` and `node_modules`, test files next to the code, and files outside the workspace follow.
+
+| CLI option | MCP argument | Meaning |
+| --- | --- | --- |
+| `--summary-only` | `summary_only` | Only the number of references per file |
+| `--path-filter <pattern>` | `path_filter` | Keep only matching files |
+| `--exclude <pattern>` | `exclude` | Leave out matching files |
+| `--limit <n>` | `limit` | Reference lines to print, 30 by default and at most 500 |
+| `--offset <n>` | `offset` | Reference lines to skip |
+| `--line <n>` | `line_hint` | Line of the symbol, if its name occurs more than once |
+
+Several patterns are separated by commas. The CLI options can also be repeated, and the MCP arguments accept arrays. Patterns ignore case and apply to paths within the workspace:
+
+- `docs_src` matches every path that contains it.
+- `fastapi/` or `src/router` matches paths that start with it, or that contain it at the start of a directory or file name.
+- `*.py`, `src/**/*.ts` or `docs*/` is a glob. `*` stays within one directory and `**` does not. A matching directory includes everything in it.
+
+```bash
+fastlsp impact fastapi/encoders.py jsonable_encoder --exclude docs_src,tests
+```
+
+Without `--line`, fastlsp picks the outermost declaration with that name in the file, or else its first use in the code. Names in comments and strings are ignored.
+
+TypeScript servers load the nearest `tsconfig.json`. If it has an empty `files` list or project references, and there are other `tsconfig.*.json` files next to it, a note at the end names those files, because references in their projects may be missing.
+
 ## Daemon
 
 The daemon starts on the first call. You can also control it directly:
@@ -109,7 +144,26 @@ fastlsp daemon --status
 fastlsp stop             # or: fastlsp daemon --stop
 ```
 
-`fastlsp check` waits for the server to report on the current content of the file: up to 2 seconds after an edit, and up to 5 seconds for the first report while the server is starting or indexing. If the server is still indexing after that, `check` prints `Server is still indexing; diagnostics not ready yet.` and sets `"indexing": true` in its `--json` output. For a directory, `check` reports only files inside the workspace.
+`fastlsp check` waits up to 2 seconds for the server to report on an edited file. For a directory, it reports only files inside the workspace.
+
+### Loading a project
+
+A language server that was just started knows only part of the project, so the first requests wait until it has loaded everything they depend on: up to 30 seconds for Rust, 20 for Go and 15 for TypeScript, JavaScript and Python. Set `FASTLSP_INDEXING_TIMEOUT_SECS` (1 to 600) in the environment of the process that starts the daemon to change the limit for all languages. Requests to a loaded server do not wait.
+
+If the limit passes, `check`, `impact`, `context` and `outline` return what the server knows so far, followed by:
+
+```text
+[warning: language server still indexing — results may be incomplete; retry in a moment]
+```
+
+With `--json`, the result contains `"indexing": true` and the warning goes to standard error.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Complete result, even if it is empty |
+| 1 | Error |
+| 2 | Invalid arguments |
+| 3 | Incomplete result, because the server is still indexing |
 
 On Linux and macOS, the daemon runs in its own session and shuts down cleanly on `SIGTERM`, `SIGINT` and `SIGHUP`.
 
@@ -120,6 +174,7 @@ These limits are built in:
 | Warm workspaces | 3, least recently used is evicted |
 | Open documents per language server | 128, least recently used is closed |
 | Diagnostics for files outside the workspace | 64 files |
+| Reference lines per `impact` call | 500 |
 | Symbols listed by `outline` | 200, innermost are omitted first |
 | Idle shutdown | 15 minutes |
 | Memory per language server process | 2 GiB, then the server is stopped |

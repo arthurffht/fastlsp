@@ -344,6 +344,7 @@ fn requests_on_one_connection_are_answered_as_they_finish() {
             id,
             method: method.to_string(),
             params,
+            client_path: None,
         };
         for request in [
             request(7, "lsp/outline", json!({ "file": file })),

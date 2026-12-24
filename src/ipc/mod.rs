@@ -90,6 +90,10 @@ pub struct IpcRequest {
     pub id: u64,
     pub method: String,
     pub params: Value,
+    /// `PATH` of the client, where the daemon looks for language servers and the tools they
+    /// need. The daemon's own `PATH` is that of whichever process started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_path: Option<String>,
 }
 
 /// JSON-RPC style IPC error object.
@@ -263,6 +267,7 @@ mod tests {
             id: 42,
             method: "daemon/status".to_string(),
             params: serde_json::json!({ "verbose": true }),
+            client_path: Some("/opt/node/bin".to_string()),
         };
 
         let mut buf = Vec::new();
@@ -283,6 +288,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, FastLspError::FrameTooLarge { .. }));
+    }
+
+    #[test]
+    fn client_path_is_optional_on_the_wire() {
+        // Sent by clients that do not know the field yet.
+        let raw = serde_json::json!({ "id": 1, "method": "lsp/check", "params": {} });
+        let request: IpcRequest = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(request.client_path, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
     }
 
     #[test]

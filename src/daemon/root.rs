@@ -156,6 +156,21 @@ pub fn resolve_workspace(file_path: &Path) -> Result<WorkspaceKey> {
     })
 }
 
+/// Returns the directory a server for `language` would be started in for files in `dir`,
+/// spelled like `dir` itself.
+pub fn language_root(dir: &Path, language: Language) -> PathBuf {
+    find_nearest_manifest(dir, language)
+        .or_else(|| enclosing_checkout(dir).map(Path::to_path_buf))
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
+/// Returns the closest ancestor of `dir`, or `dir` itself, that is the root of a git
+/// checkout.
+pub fn enclosing_checkout(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+}
+
 /// Walks upward from `start_dir` to find the nearest manifest for `language`.
 ///
 /// Primary manifests (e.g., `tsconfig.json`/`jsconfig.json`) take precedence over

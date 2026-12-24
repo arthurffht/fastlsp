@@ -489,7 +489,7 @@ def wait_for_lsp_warmup(
             rc_o, out_o, _, _ = run_capture(
                 [str(fastlsp_bin), "outline", str(outline_file)],
                 cwd=repo_dir,
-                timeout=30,
+                timeout=60,
             )
             if rc_o == 0 and out_o.strip() and "(no symbols)" not in out_o:
                 outline_ready = True
@@ -497,7 +497,7 @@ def wait_for_lsp_warmup(
         rc, out, _, _ = run_capture(
             [str(fastlsp_bin), "impact", str(impact_file), impact_symbol],
             cwd=repo_dir,
-            timeout=30,
+            timeout=60,
         )
         if rc == 0 and out.strip() and not out.strip().startswith("No references found"):
             impact_ready = True
@@ -854,7 +854,7 @@ def benchmark_repo(
             "p95_ms": round(percentile(impact_samples_ms, 95.0), 2),
             "output_bytes": impact_bytes,
             "output_tokens_est": impact_tokens,
-            "reference_lines": max(0, len(impact_out.splitlines()) - 1),
+            "reference_lines": max(0, len(impact_out.splitlines()) - 2),
             "raw_grep_bytes": grep_bytes,
             "raw_grep_tokens_est": grep_tokens,
             "token_reduction_pct": impact_reduction_pct,

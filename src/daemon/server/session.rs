@@ -1,7 +1,7 @@
 //! A single language server session and how it is started.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -9,7 +9,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::DaemonState;
 use crate::daemon::registry::{
     default_global_config_path, load_global_config, parse_repo_config, resolve_server,
-    GlobalConfig, RepoConfig,
+    GlobalConfig, RepoConfig, SearchPath,
 };
 use crate::daemon::root::{resolve_workspace_root, GitHeadWatcher, WorkspaceKey};
 use crate::daemon::sync::{DocumentSyncState, FileChangeType, WorkspaceWatcher};
@@ -24,6 +24,7 @@ use crate::lsp::uri::path_to_uri;
 pub(super) struct WorkspaceSession {
     pub(super) client: Arc<LspClient>,
     pub(super) preset_id: String,
+    pub(super) executable: PathBuf,
     watcher: Option<WorkspaceWatcher>,
     /// Records the branch the server was started on.
     git_head: Option<GitHeadWatcher>,
@@ -88,14 +89,20 @@ impl WorkspaceSession {
 }
 
 impl DaemonState {
-    pub(super) async fn start_session(&self, key: &WorkspaceKey) -> Result<WorkspaceSession> {
+    pub(super) async fn start_session(
+        &self,
+        key: &WorkspaceKey,
+        client_path: Option<&str>,
+    ) -> Result<WorkspaceSession> {
         // Reading configuration and probing for servers block, the latter even runs
         // `rust-analyzer --version`, so keep them away from the threads serving requests.
         let (language, root) = (key.language, key.manifest_root.clone());
+        let search = SearchPath::from_env(client_path);
         let (resolved, git_head, diagnostics_root) = run_blocking(move || {
             let global_cfg = load_global_config(&default_global_config_path())?;
             let repo_cfg = load_repo_config_if_present(&root, &global_cfg)?;
-            let resolved = resolve_server(language, &root, &global_cfg, repo_cfg.as_ref())?;
+            let resolved =
+                resolve_server(language, &root, &global_cfg, repo_cfg.as_ref(), &search)?;
             // Servers may load the project around a package, e.g. a whole Cargo workspace.
             let diagnostics_root = resolve_workspace_root(&root)?;
             Ok((
@@ -105,6 +112,16 @@ impl DaemonState {
             ))
         })
         .await?;
+        self.logger.info(
+            "daemon:session",
+            &format!(
+                "starting {} for {}: {} (found in {})",
+                resolved.preset_id,
+                key.manifest_root.display(),
+                resolved.executable.display(),
+                resolved.source.label()
+            ),
+        );
 
         // Watch from the start: files may change while the server is loading them. Setting
         // up the watcher walks the whole tree on some platforms.
@@ -134,6 +151,7 @@ impl DaemonState {
         Ok(WorkspaceSession {
             client: Arc::new(client),
             preset_id: resolved.preset_id,
+            executable: resolved.executable,
             watcher: watcher.await.unwrap_or_default(),
             git_head,
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(

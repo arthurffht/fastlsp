@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
@@ -9,8 +9,9 @@ use crate::error::Result;
 use crate::stats::{detect_client, record_for_client};
 use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
-use crate::tools::impact::{execute_impact, format_impact_text};
+use crate::tools::impact::{execute_impact, format_impact_text, ImpactOptions};
 use crate::tools::outline::{execute_outline, format_outline_text};
+use crate::tools::path_filter::split_patterns;
 use crate::tools::ToolBackend;
 
 /// Default MCP protocol version echoed when the client does not specify one.
@@ -32,59 +33,60 @@ pub struct McpSchemaStats {
 
 /// Returns the canonical 4-tool MCP `tools/list` payload.
 ///
-/// Kept deliberately ultra-lean (`<1,600` chars / `<400` tokens) so agent context
-/// overhead stays negligible while communicating when to prefer LSP tools over
-/// shell builds or multi-file grep.
+/// Every agent pays for this text on each request, so it is kept ultra-lean (`<1,600` chars /
+/// `<400` tokens) and spends its words on when a tool beats text search or a shell build.
 pub fn mcp_tools_list_result() -> Value {
+    let string = json!({ "type": "string" });
+    let integer = json!({ "type": "integer" });
     json!({
         "tools": [
             {
                 "name": "check",
-                "description": "Instant diagnostics via warm LSP (top 20, errors first). Prefer over cargo check, tsc, pyright, or go vet.",
+                "description": "Type-accurate diagnostics in milliseconds from a warm language server. Run after every edit instead of cargo check, tsc, pyright or go vet.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "File or dir path (default: cwd)"
-                        }
+                        "path": { "type": "string", "description": "File or dir (default: cwd)" }
                     }
                 }
             },
             {
                 "name": "impact",
-                "description": "Find all symbol references and call sites via LSP (capped at 30). Prefer over grep before refactors.",
+                "description": "Full cross-file blast radius of a symbol: reference counts per file, production code first, then call sites. Use before a rename, refactor or signature change; unlike grep it skips same-named symbols, comments and strings.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "file": { "type": "string" },
-                        "symbol": { "type": "string" },
-                        "line_hint": { "type": "integer" }
+                        "file": string,
+                        "symbol": string,
+                        "line_hint": integer,
+                        "summary_only": { "type": "boolean" },
+                        "path_filter": { "type": "string", "description": "Comma-separated globs or prefixes" },
+                        "exclude": string,
+                        "limit": integer,
+                        "offset": integer
                     },
                     "required": ["file", "symbol"]
                 }
             },
             {
                 "name": "context",
-                "description": "Get hover type signature and definition for a symbol via LSP. Prefer over reading external files.",
+                "description": "Resolved type signature and definition of a symbol. Use for overloaded, shadowed, inherited or imported names, where grep is ambiguous.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "file": { "type": "string" },
-                        "symbol": { "type": "string" },
-                        "line_hint": { "type": "integer" }
+                        "file": string,
+                        "symbol": string,
+                        "line_hint": integer
                     },
                     "required": ["file", "symbol"]
                 }
             },
             {
                 "name": "outline",
-                "description": "List compact document symbols and line ranges via LSP. Prefer over reading whole files.",
+                "description": "Symbols of a file with line ranges. Use before reading a large file, then read only the lines you need.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "file": { "type": "string" }
-                    },
+                    "properties": { "file": string },
                     "required": ["file"]
                 }
             }
@@ -298,9 +300,15 @@ async fn handle_tool_call(
                 .map(|v| v as u32);
             let file_path = PathBuf::from(file);
             target_file = Some(file_path.clone());
-            execute_impact(backend, &file_path, symbol, line_hint)
-                .await
-                .map(|summary| format_impact_text(&summary))
+            execute_impact(
+                backend,
+                &file_path,
+                symbol,
+                line_hint,
+                &impact_options(&args),
+            )
+            .await
+            .map(|summary| format_impact_text(&summary))
         }
         "context" => {
             let Some(file) = args.get("file").and_then(Value::as_str) else {
@@ -371,6 +379,31 @@ async fn handle_tool_call(
     }
 }
 
+/// Reads the optional arguments of `impact`. Patterns may be given as one comma-separated
+/// string or as an array.
+fn impact_options(args: &Map<String, Value>) -> ImpactOptions {
+    let defaults = ImpactOptions::default();
+    let number = |name: &str| {
+        let value = args.get(name)?.as_u64()?;
+        Some(usize::try_from(value).unwrap_or(usize::MAX))
+    };
+    let patterns = |name: &str| match args.get(name) {
+        Some(Value::String(patterns)) => split_patterns([patterns]),
+        Some(Value::Array(patterns)) => split_patterns(patterns.iter().filter_map(Value::as_str)),
+        _ => Vec::new(),
+    };
+    ImpactOptions {
+        limit: number("limit").unwrap_or(defaults.limit),
+        offset: number("offset").unwrap_or(defaults.offset),
+        summary_only: args
+            .get("summary_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.summary_only),
+        path_filter: patterns("path_filter"),
+        exclude: patterns("exclude"),
+    }
+}
+
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -419,6 +452,51 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["check", "impact", "context", "outline"]);
+    }
+
+    #[test]
+    fn schema_covers_every_impact_option() {
+        let payload = mcp_tools_list_result();
+        let properties = payload["tools"][1]["inputSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "exclude",
+                "file",
+                "limit",
+                "line_hint",
+                "offset",
+                "path_filter",
+                "summary_only",
+                "symbol"
+            ]
+        );
+    }
+
+    #[test]
+    fn impact_options_accept_strings_and_arrays() {
+        let parse = |args: Value| impact_options(args.as_object().unwrap());
+        assert_eq!(parse(json!({})), ImpactOptions::default());
+        assert_eq!(
+            parse(json!({
+                "limit": 5,
+                "offset": 10,
+                "summary_only": true,
+                "path_filter": "src/, lib/",
+                "exclude": ["tests", "*.md,docs"]
+            })),
+            ImpactOptions {
+                limit: 5,
+                offset: 10,
+                summary_only: true,
+                path_filter: vec!["src/".to_string(), "lib/".to_string()],
+                exclude: vec!["tests".to_string(), "*.md".to_string(), "docs".to_string()],
+            }
+        );
     }
 
     #[tokio::test]

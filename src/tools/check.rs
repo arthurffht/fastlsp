@@ -6,14 +6,9 @@ use crate::daemon::root::confine_path_to_workspace;
 use crate::error::{FastLspError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
 use crate::tools::{
-    confine_to_current_workspace, find_representative_source_file, format_uri_display, ToolBackend,
+    confine_to_current_workspace, find_representative_source_file, finish_report,
+    format_uri_display, ToolBackend,
 };
-
-/// Reported instead of a clean result while the server cannot vouch for the file yet.
-pub const INDEXING_MESSAGE: &str = "Server is still indexing; diagnostics not ready yet.";
-
-/// Appended to diagnostics that indexing may still extend or replace.
-const PARTIAL_RESULTS_MESSAGE: &str = "Server is still indexing; results may be incomplete.";
 
 /// Resolved target for a `check` invocation.
 #[derive(Debug, Clone)]
@@ -97,13 +92,8 @@ pub fn enforce_check_cap(summary: &mut DiagnosticsSummary) {
 
 /// Formats `DiagnosticsSummary` into a compact, deterministic text report.
 pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> String {
-    if summary.diagnostics.is_empty() {
-        let message = if summary.indexing {
-            INDEXING_MESSAGE
-        } else {
-            "No diagnostics."
-        };
-        return message.to_string();
+    if summary.diagnostics.is_empty() && !summary.indexing {
+        return "No diagnostics.".to_string();
     }
 
     let mut lines = Vec::with_capacity(summary.diagnostics.len() + 2);
@@ -113,10 +103,7 @@ pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> St
     if let Some(notice) = &summary.overflow_notice {
         lines.push(notice.clone());
     }
-    if summary.indexing {
-        lines.push(PARTIAL_RESULTS_MESSAGE.to_string());
-    }
-    lines.join("\n")
+    finish_report(lines, summary.indexing)
 }
 
 fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
@@ -140,6 +127,7 @@ mod tests {
     use super::*;
     use crate::lsp::diagnostics::DiagnosticSeverity;
     use crate::lsp::encoding::{Position, Range};
+    use crate::tools::INDEXING_WARNING;
 
     #[test]
     fn formats_capped_diagnostics_with_overflow_footer() {
@@ -182,7 +170,7 @@ mod tests {
 
         summary.indexing = true;
         let text = format_check_text(&summary, None);
-        assert!(text.ends_with(PARTIAL_RESULTS_MESSAGE));
+        assert!(text.ends_with(&format!("...and 5 more\n{INDEXING_WARNING}")));
     }
 
     #[test]
@@ -190,6 +178,6 @@ mod tests {
         let mut summary = DiagnosticsSummary::default();
         assert_eq!(format_check_text(&summary, None), "No diagnostics.");
         summary.indexing = true;
-        assert_eq!(format_check_text(&summary, None), INDEXING_MESSAGE);
+        assert_eq!(format_check_text(&summary, None), INDEXING_WARNING);
     }
 }

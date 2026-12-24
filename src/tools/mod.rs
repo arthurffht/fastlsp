@@ -3,12 +3,15 @@ pub mod context;
 pub mod hook;
 pub mod impact;
 pub mod outline;
+pub mod path_filter;
+pub mod tsconfig;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -18,7 +21,30 @@ use crate::daemon::root::{confine_path_in_workspace, resolve_workspace_root, Lan
 use crate::daemon::server::{DaemonConfig, DaemonState};
 use crate::error::{FastLspError, Result};
 use crate::ipc::IpcRequest;
+use crate::lsp::encoding::Position;
+use crate::lsp::fuzzy::is_mentioned;
 use crate::lsp::uri::{strip_windows_verbatim_prefix, uri_to_path};
+
+/// Ends every result obtained from a language server that has not loaded the project yet, so
+/// that missing entries are not mistaken for a complete answer.
+pub const INDEXING_WARNING: &str =
+    "[warning: language server still indexing — results may be incomplete; retry in a moment]";
+
+/// Joins the `lines` of a text report, followed by [`INDEXING_WARNING`] if it applies.
+fn finish_report(mut lines: Vec<String>, indexing: bool) -> String {
+    if indexing {
+        lines.push(INDEXING_WARNING.to_string());
+    }
+    lines.join("\n")
+}
+
+/// Reads the `indexing` flag of a daemon response.
+fn is_indexing(response: &Value) -> bool {
+    response
+        .get("indexing")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 
 /// Execution backend for tool handlers.
 ///
@@ -114,6 +140,7 @@ impl ToolBackend {
                 id: 1,
                 method: method.to_string(),
                 params,
+                client_path: None,
             })
             .await;
         if let Some(err) = resp.error {
@@ -132,6 +159,27 @@ pub fn confine_to_current_workspace(requested: &Path) -> Result<(PathBuf, PathBu
     let workspace_root = resolve_workspace_root(&cwd)?;
     let confined = confine_path_in_workspace(requested, &cwd, &workspace_root)?;
     Ok((confined, workspace_root))
+}
+
+/// Confines `file` like [`confine_to_current_workspace`] and makes sure that it mentions
+/// `symbol`, so that a typo is reported without starting a language server.
+fn confine_symbol_query(file: &Path, symbol: &str) -> Result<(PathBuf, PathBuf)> {
+    let (file, workspace_root) = confine_to_current_workspace(file)?;
+    if is_mentioned(&fs::read_to_string(&file)?, symbol) {
+        Ok((file, workspace_root))
+    } else {
+        Err(FastLspError::SymbolNotFound {
+            symbol: symbol.to_string(),
+            file: file.display().to_string(),
+        })
+    }
+}
+
+/// Reads the name and position of the symbol that the daemon found for `requested`.
+fn resolved_symbol(response: &Value, requested: &str) -> Result<(String, Position)> {
+    let name = response["symbol"].as_str().unwrap_or(requested);
+    let position = Position::deserialize(&response["position"])?;
+    Ok((name.to_string(), position))
 }
 
 /// Formats a `file://` URI into a compact, display-friendly path relative to `cwd`

@@ -14,7 +14,9 @@ A `fastlsp.toml` inside a repository can never introduce a command.
 - `preset` accepts only the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`.
 - `command` and `binary` accept only an absolute path that you have listed in `allowlisted_binaries` in your own global configuration.
 
-Servers are started directly and not through a shell. On Windows, only `.exe`, `.com`, `.cmd` and `.bat` files are considered. A `.cmd` launcher written by npm, pnpm or yarn is not executed: fastlsp reads the script path from it and starts Node.js directly. Any other batch file is run with the argument escaping of the Rust standard library. Python and TypeScript servers installed inside the project (`.venv`, `node_modules/.bin`) take priority over `PATH`, so a repository that ships those directories also chooses that binary.
+Servers are started directly and not through a shell. On Windows, only `.exe`, `.com`, `.cmd` and `.bat` files are considered. A `.cmd` launcher written by npm, pnpm or yarn is not executed: fastlsp reads the script path from it and starts Node.js directly. Any other batch file is run with the argument escaping of the Rust standard library. Python and TypeScript servers installed inside the project (`.venv`, `venv`, `.conda`, `node_modules/.bin`), or in a parent directory up to the root of the git repository, take priority over `PATH`, so a repository that ships those directories also chooses that binary.
+
+After the project, fastlsp searches the `PATH` of the requesting client and then that of the daemon. Relative entries are ignored. Only processes of the same user can send requests, and a language server is started with that combined `PATH`.
 
 ## Local IPC
 

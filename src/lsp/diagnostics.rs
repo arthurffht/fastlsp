@@ -88,6 +88,35 @@ impl DiagnosticItem {
     }
 }
 
+impl DiagnosticItem {
+    /// Parses a diagnostic as reported by `tsserver`, whose lines and offsets start at one.
+    pub fn from_tsserver_value(uri: String, value: &Value) -> Option<Self> {
+        let position = |field: &str| {
+            let location = value.get(field)?;
+            Some(Position {
+                line: (location["line"].as_u64()? as u32).saturating_sub(1),
+                character: (location["offset"].as_u64()? as u32).saturating_sub(1),
+            })
+        };
+        Some(Self {
+            uri,
+            range: Range {
+                start: position("start")?,
+                end: position("end")?,
+            },
+            severity: match value["category"].as_str() {
+                Some("warning") => DiagnosticSeverity::Warning,
+                Some("suggestion") => DiagnosticSeverity::Hint,
+                Some("message") => DiagnosticSeverity::Information,
+                _ => DiagnosticSeverity::Error,
+            },
+            code: value["code"].as_u64().map(|code| code.to_string()),
+            source: Some(value["source"].as_str().unwrap_or("typescript").to_string()),
+            message: value["text"].as_str()?.to_string(),
+        })
+    }
+}
+
 /// Deterministic, capped diagnostic report returned by `fastlsp check`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsSummary {
@@ -95,8 +124,8 @@ pub struct DiagnosticsSummary {
     pub total_count: usize,
     pub truncated_count: usize,
     pub overflow_notice: Option<String>,
-    /// True when the server was still indexing and had not reported on the current
-    /// document yet, so an empty `diagnostics` list does not mean the file is clean.
+    /// True when the server was still indexing or had not reported on the current document
+    /// yet, so an empty `diagnostics` list does not mean the file is clean.
     #[serde(default)]
     pub indexing: bool,
 }
@@ -106,6 +135,11 @@ struct UriDiagnosticsEntry {
     push_items: Vec<DiagnosticItem>,
     pull_items: Vec<DiagnosticItem>,
     pull_result_id: Option<String>,
+    /// `pull_items` was the complete report when it was stored, not an addition to
+    /// `push_items`.
+    pull_is_complete: bool,
+    /// Diagnostics were pushed after `pull_items` was stored.
+    pushed_since_pull: bool,
     /// Store revision of the latest `publishDiagnostics`; zero when none has arrived.
     push_revision: u64,
     /// Document version declared by the latest `publishDiagnostics`, if any.
@@ -114,6 +148,21 @@ struct UriDiagnosticsEntry {
     external: bool,
     /// Value of the update counter when this entry last changed.
     updated: u64,
+}
+
+impl UriDiagnosticsEntry {
+    /// Returns everything known about the file. `just_pulled` tells that the caller has
+    /// requested a report on it, which is then the latest one.
+    fn items(&self, just_pulled: bool) -> impl Iterator<Item = &DiagnosticItem> {
+        let (push, pull) = if !self.pull_is_complete {
+            (true, true)
+        } else {
+            let pull = just_pulled || !self.pushed_since_pull;
+            (!pull, pull)
+        };
+        let push = push.then_some(&self.push_items).into_iter().flatten();
+        push.chain(pull.then_some(&self.pull_items).into_iter().flatten())
+    }
 }
 
 /// Hybrid diagnostics store supporting both push (`publishDiagnostics`) and
@@ -153,6 +202,7 @@ impl DiagnosticsStore {
         entry.push_items = items;
         entry.push_revision = revision;
         entry.push_version = version;
+        entry.pushed_since_pull = true;
     }
 
     /// Returns the entry for `uri`, creating it if needed. A new file outside the workspace
@@ -209,12 +259,23 @@ impl DiagnosticsStore {
         if let Some(new_items) = items {
             entry.pull_items = new_items;
         }
+        entry.pull_is_complete = false;
+    }
+
+    /// Stores a report that covers everything the server has to say about `uri`, including
+    /// what it pushed so far.
+    pub fn update_complete(&mut self, uri: String, items: Vec<DiagnosticItem>) {
+        let entry = self.entry(uri);
+        entry.pull_items = items;
+        entry.pull_is_complete = true;
+        entry.pushed_since_pull = false;
     }
 
     /// Forgets pulled diagnostics for `uri` after a failed pull left them outdated.
     pub fn discard_pull(&mut self, uri: &str) {
         if let Some(entry) = self.by_uri.get_mut(uri) {
             entry.pull_items.clear();
+            entry.pull_is_complete = false;
             entry.pull_result_id = None;
         }
     }
@@ -290,8 +351,17 @@ impl DiagnosticsStore {
                 Some(target) => target == uri.as_str(),
                 None => !entry.external,
             })
-            .flat_map(|(_, entry)| entry.push_items.iter().chain(&entry.pull_items))
-            .filter(|item| seen.insert(*item))
+            .flat_map(|(_, entry)| entry.items(target_uri.is_some()))
+            .filter(|item| {
+                // Servers may name their source differently on both channels.
+                seen.insert((
+                    &item.uri,
+                    item.range,
+                    item.severity,
+                    &item.code,
+                    &item.message,
+                ))
+            })
             .collect();
 
         all.sort_by(|a, b| {
@@ -524,6 +594,58 @@ mod tests {
             messages(&store.query(Some(URI), MAX_DIAGNOSTICS_CAP)),
             vec!["shared", "syntax error"]
         );
+    }
+
+    #[test]
+    fn complete_pull_replaces_pushed_items_until_the_next_push() {
+        const URI: &str = "file:///a.ts";
+        let error = |text| mk_diag(URI, 1, DiagnosticSeverity::Error, text);
+        let mut store = DiagnosticsStore::new();
+        let query = |store: &DiagnosticsStore, target| {
+            let summary = store.query(target, MAX_DIAGNOSTICS_CAP);
+            messages(&summary).join(",")
+        };
+
+        // Pushed before the latest edit, which fixed it.
+        store.update_push(URI.to_string(), None, vec![error("outdated")]);
+        store.update_complete(URI.to_string(), Vec::new());
+        assert_eq!(query(&store, Some(URI)), "");
+        assert_eq!(query(&store, None), "");
+
+        // A push may be partial, so whoever has just pulled does not look at it. For other
+        // files it is the latest news.
+        store.update_complete(URI.to_string(), vec![error("pulled")]);
+        store.update_push(URI.to_string(), None, Vec::new());
+        assert_eq!(query(&store, Some(URI)), "pulled");
+        assert_eq!(query(&store, None), "");
+
+        // Without a new report, only pushed diagnostics are left.
+        store.update_push(URI.to_string(), None, vec![error("pushed")]);
+        store.discard_pull(URI);
+        assert_eq!(query(&store, Some(URI)), "pushed");
+    }
+
+    #[test]
+    fn tsserver_diagnostics_are_converted() {
+        let parse =
+            |value: Value| DiagnosticItem::from_tsserver_value("file:///a.ts".to_string(), &value);
+        let item = parse(serde_json::json!({
+            "start": { "line": 2, "offset": 9 },
+            "end": { "line": 2, "offset": 10 },
+            "text": "Type 'number' is not assignable to type 'string'.",
+            "code": 2322,
+            "category": "error"
+        }))
+        .unwrap();
+        let position = |character| Position { line: 1, character };
+        assert_eq!(
+            (item.range.start, item.range.end),
+            (position(8), position(9))
+        );
+        assert_eq!(item.severity, DiagnosticSeverity::Error);
+        assert_eq!(item.code.as_deref(), Some("2322"));
+        assert_eq!(item.source.as_deref(), Some("typescript"));
+        assert_eq!(parse(serde_json::json!({ "text": "no position" })), None);
     }
 
     #[test]

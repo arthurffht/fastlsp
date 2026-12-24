@@ -4,7 +4,7 @@ use std::process::ExitCode;
 async fn main() -> ExitCode {
     fastlsp::update::remove_old_binary();
     match fastlsp::cli::run().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE

@@ -9,8 +9,8 @@ use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
 use crate::lsp::uri::path_to_uri;
 use crate::stats::{detect_client, record_for_client};
-use crate::tools::check::{execute_check, INDEXING_MESSAGE};
-use crate::tools::{format_path_display, ToolBackend};
+use crate::tools::check::execute_check;
+use crate::tools::{format_path_display, ToolBackend, INDEXING_WARNING};
 
 /// Executes the post-edit hook `fastlsp hook --file <path>`.
 ///
@@ -51,7 +51,7 @@ pub async fn execute_hook(file: &Path) -> Result<()> {
     };
 
     if summary.indexing {
-        logger.warn("hook", &format!("{}: {INDEXING_MESSAGE}", file.display()));
+        logger.warn("hook", &format!("{}: {INDEXING_WARNING}", file.display()));
     }
 
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());

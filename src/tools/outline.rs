@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::Result;
-use crate::tools::{confine_to_current_workspace, format_uri_display, ToolBackend};
+use crate::tools::{
+    confine_to_current_workspace, finish_report, format_uri_display, is_indexing, ToolBackend,
+};
 
 /// Hard cap on returned symbols, so that generated or very large files stay compact.
 pub const MAX_OUTLINE_SYMBOLS: usize = 200;
@@ -37,6 +39,9 @@ pub struct OutlineSummary {
     pub truncated_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow_notice: Option<String>,
+    /// The server had not loaded the project yet.
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 /// Executes `outline` against the warm daemon (or sandbox fallback).
@@ -61,7 +66,10 @@ pub async fn execute_outline(backend: &ToolBackend, file: &Path) -> Result<Outli
         .to_string();
     let path = format_uri_display(&uri, cwd.as_deref());
     let symbols = parse_document_symbols(resp.get("symbols").unwrap_or(&Value::Null));
-    Ok(summarize_outline(uri, path, symbols, MAX_OUTLINE_SYMBOLS))
+    Ok(OutlineSummary {
+        indexing: is_indexing(&resp),
+        ..summarize_outline(uri, path, symbols, MAX_OUTLINE_SYMBOLS)
+    })
 }
 
 /// Caps `symbols` at `cap` entries in total.
@@ -97,6 +105,7 @@ pub fn summarize_outline(
         total_count,
         truncated_count,
         overflow_notice,
+        indexing: false,
     }
 }
 
@@ -215,7 +224,12 @@ fn symbol_kind_label(kind: u64) -> &'static str {
 /// Formats `OutlineSummary` into a compact, indented line-range outline.
 pub fn format_outline_text(summary: &OutlineSummary) -> String {
     if summary.symbols.is_empty() {
-        return format!("{}: (no symbols)", summary.path);
+        let found = if summary.indexing {
+            "(no symbols yet)"
+        } else {
+            "(no symbols)"
+        };
+        return finish_report(vec![format!("{}: {found}", summary.path)], summary.indexing);
     }
 
     let mut lines = vec![format!("{}:", summary.path)];
@@ -223,7 +237,7 @@ pub fn format_outline_text(summary: &OutlineSummary) -> String {
         render_symbol(sym, 1, &mut lines);
     }
     lines.extend(summary.overflow_notice.clone());
-    lines.join("\n")
+    finish_report(lines, summary.indexing)
 }
 
 fn render_symbol(sym: &OutlineSymbol, depth: usize, out: &mut Vec<String>) {

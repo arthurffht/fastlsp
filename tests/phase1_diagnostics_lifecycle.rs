@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fastlsp::daemon::server::DaemonConfig;
-use fastlsp::lsp::settle::DiagnosticsWait;
-use fastlsp::tools::check::{format_check_text, INDEXING_MESSAGE};
+use fastlsp::lsp::settle::WaitLimits;
+use fastlsp::tools::check::format_check_text;
+use fastlsp::tools::INDEXING_WARNING;
 use serde_json::json;
 use support::{fake_server, kill_process, messages, wait_until, Cli, Daemon, Workspace};
 
@@ -71,23 +72,24 @@ fn main() -> ExitCode {
 
 fn indexing_server_is_never_reported_as_clean() {
     let workspace = Workspace::new("indexing");
-    let daemon = Daemon::with_wait(DiagnosticsWait {
-        cold_start: Duration::from_millis(600),
-        ..DiagnosticsWait::default()
-    });
+    let daemon = Daemon::with_cold_start(Duration::from_millis(600));
 
     let file = workspace.write("main.ts", "export const a = 1;\n");
     let started = Instant::now();
     let summary = daemon.check(&file);
     assert!(summary.diagnostics.is_empty());
     assert!(summary.indexing);
-    assert_eq!(format_check_text(&summary, None), INDEXING_MESSAGE);
+    assert_eq!(format_check_text(&summary, None), INDEXING_WARNING);
     assert!(started.elapsed() >= Duration::from_millis(600));
 
     assert!(daemon.check_workspace(&file).indexing);
 
     // The same empty answer means "clean" once the server has finished indexing.
     workspace.signal("finish-indexing");
+    wait_until("end of indexing", || {
+        let status = daemon.expect_ok("daemon/status", json!({}));
+        status["active_workspaces"][0]["readiness"] == "ready"
+    });
     let summary = daemon.check(&file);
     assert!(!summary.indexing);
     assert_eq!(format_check_text(&summary, None), "No diagnostics.");
@@ -125,7 +127,7 @@ fn check_awaits_delayed_push_for_the_edited_version() {
     assert_eq!(messages(&daemon.check(&file)), ["version 2"]);
     let waited = started.elapsed();
     assert!(
-        waited >= fake_server::PUSH_DELAY && waited < DiagnosticsWait::default().push,
+        waited >= fake_server::PUSH_DELAY && waited < WaitLimits::default().push,
         "must return as soon as the push arrives, waited {waited:?}"
     );
 
@@ -241,15 +243,15 @@ fn evicted_servers_are_shut_down() {
 fn cli_reports_indexing_and_prunes_dead_server() {
     let workspace = Workspace::new("indexing");
     workspace.write("main.ts", "export const a = 1;\n");
-    let cli = Cli::new(&workspace);
+    let cli = Cli::with_indexing_timeout(&workspace, 1);
 
     let check = cli.spawn(&["check", "main.ts"]);
     let hook = cli.spawn(&["hook", "--file", "main.ts"]);
     let check = check.wait_with_output().expect("wait for check");
-    assert!(check.status.success(), "{check:?}");
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
     assert_eq!(
         String::from_utf8_lossy(&check.stdout).trim(),
-        INDEXING_MESSAGE
+        INDEXING_WARNING
     );
     // The hook reports errors only; it must not turn a pending result into output.
     let hook = hook.wait_with_output().expect("wait for hook");

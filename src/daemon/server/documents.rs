@@ -40,6 +40,7 @@ impl DaemonState {
         &self,
         file_path: &Path,
         workspace_root: Option<&Path>,
+        client_path: Option<&str>,
     ) -> Result<SyncedDocument> {
         let canonical_file = match confine_daemon_file_path(file_path, workspace_root) {
             Err(FastLspError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -58,7 +59,7 @@ impl DaemonState {
             )));
         }
 
-        let session = self.acquire_session(&key).await?;
+        let session = self.acquire_session(&key, client_path).await?;
         let client = Arc::clone(&session.client);
 
         let mut documents = session.documents.lock().await;

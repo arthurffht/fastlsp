@@ -181,10 +181,12 @@ impl DaemonState {
     /// died, or it can no longer be kept in sync.
     ///
     /// Concurrent requests for the same workspace share a single start, while requests for
-    /// other workspaces are never held up by it.
+    /// other workspaces are never held up by it. A new server is also looked for in
+    /// `client_path`.
     pub(super) async fn acquire_session(
         &self,
         key: &WorkspaceKey,
+        client_path: Option<&str>,
     ) -> Result<Arc<WorkspaceSession>> {
         loop {
             let slot = {
@@ -201,7 +203,7 @@ impl DaemonState {
                 .get_or_init(|| {
                     started_here = true;
                     async {
-                        self.start_session(key)
+                        self.start_session(key, client_path)
                             .await
                             .map(Arc::new)
                             .map_err(Arc::new)

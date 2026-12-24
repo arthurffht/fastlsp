@@ -1,9 +1,10 @@
 //! Shared parts of the end-to-end suites that run against a scripted language server.
 //!
 //! The daemon starts language servers as child processes, so a test binary plays both roles:
-//! each test workspace exposes it as `node_modules/.bin/vtsls`, and when started with
-//! `--stdio` it speaks LSP instead of running tests. That needs no external runtime and
-//! behaves the same on every platform, but requires a custom `main` (`harness = false`).
+//! each test workspace exposes it under the name of a real server, usually as
+//! `node_modules/.bin/vtsls`, and when started with `--stdio` it speaks LSP instead of
+//! running tests. That needs no external runtime and behaves the same on every platform, but
+//! requires a custom `main` (`harness = false`).
 
 // Every suite uses a different subset.
 #![allow(dead_code)]
@@ -19,13 +20,18 @@ use fastlsp::daemon::logger::FileLogger;
 use fastlsp::daemon::server::{DaemonConfig, DaemonState};
 use fastlsp::ipc::{IpcRequest, IpcResponse};
 use fastlsp::lsp::diagnostics::DiagnosticsSummary;
-use fastlsp::lsp::settle::DiagnosticsWait;
+use fastlsp::lsp::settle::WaitLimits;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 /// Runs `tests` like the default harness would, or the language server if started as one.
 pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version") {
+        // Asked of `rust-analyzer` to tell it from an unusable `rustup` proxy.
+        println!("fake-server 1.0.0");
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|arg| arg == "--stdio") {
         fake_server::run();
         return ExitCode::SUCCESS;
@@ -83,35 +89,75 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
 
 // --- Fixtures ----------------------------------------------------------------
 
-/// Temporary TypeScript project whose language server is this test binary.
+/// Temporary project whose language server is this test binary.
 pub struct Workspace {
     _dir: TempDir,
     root: PathBuf,
 }
 
 impl Workspace {
+    /// TypeScript project with a local `vtsls`.
     pub fn new(behavior: &str) -> Self {
-        let dir = TempDir::new().expect("create workspace");
-        let root = fs::canonicalize(dir.path()).expect("canonicalize workspace");
-        let workspace = Self { _dir: dir, root };
+        let workspace = Self::empty(behavior);
         workspace.write("tsconfig.json", "{}\n");
         // Select the fake explicitly in case the user prefers another server.
         workspace.write("fastlsp.toml", "[servers.typescript]\npreset = \"vtsls\"\n");
+        workspace.install_server("node_modules/.bin", "vtsls");
+        workspace
+    }
 
-        let bin = workspace.root().join("node_modules").join(".bin");
-        fs::create_dir_all(&bin).expect("create bin dir");
+    /// Python project with `pyright` in its virtual environment.
+    pub fn python(behavior: &str) -> Self {
+        let workspace = Self::empty(behavior);
+        workspace.write("pyproject.toml", "[project]\nname = \"demo\"\n");
+        workspace.write("fastlsp.toml", "[servers.python]\npreset = \"pyright\"\n");
+        let bin = if cfg!(windows) { "Scripts" } else { "bin" };
+        workspace.install_server(&format!(".venv/{bin}"), "pyright-langserver");
+        workspace
+    }
+
+    /// Rust project. Its server is in the returned directory, where nothing looks for it.
+    pub fn rust(behavior: &str) -> (Self, PathBuf) {
+        let workspace = Self::empty(behavior);
+        workspace.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+        workspace.write(
+            "fastlsp.toml",
+            "[servers.rust]\npreset = \"rust-analyzer\"\n",
+        );
+        let bin = workspace.install_server("node_modules/tools", "rust-analyzer");
+        (workspace, bin)
+    }
+
+    fn empty(behavior: &str) -> Self {
+        let dir = TempDir::new().expect("create workspace");
+        let root = fs::canonicalize(dir.path()).expect("canonicalize workspace");
+        let workspace = Self { _dir: dir, root };
         fs::create_dir_all(fake_server::state_dir(workspace.root())).expect("create state dir");
+        workspace.set_state("behavior", behavior);
+        workspace
+    }
+
+    /// Installs a launcher for this binary, which adds the argument that not all servers are
+    /// started with.
+    fn install_server(&self, dir: &str, name: &str) -> PathBuf {
+        let bin = self.root().join(dir);
+        fs::create_dir_all(&bin).expect("create bin dir");
         let this = std::env::current_exe().expect("test binary path");
         #[cfg(windows)]
         {
             // The same kind of launcher npm installs.
-            let launcher = format!("@\"{}\" %*\r\n", this.display());
-            fs::write(bin.join("vtsls.cmd"), launcher).expect("install fake server");
+            let launcher = format!("@\"{}\" --stdio %*\r\n", this.display());
+            fs::write(bin.join(name).with_extension("cmd"), launcher).expect("install server");
         }
         #[cfg(unix)]
-        std::os::unix::fs::symlink(this, bin.join("vtsls")).expect("install fake server");
-        workspace.set_state("behavior", behavior);
-        workspace
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join(name);
+            let launcher = format!("#!/bin/sh\nexec '{}' --stdio \"$@\"\n", this.display());
+            fs::write(&path, launcher).expect("install server");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make executable");
+        }
+        bin
     }
 
     pub fn root(&self) -> &Path {
@@ -170,9 +216,13 @@ impl Daemon {
         Self::with_config(DaemonConfig::default())
     }
 
-    pub fn with_wait(diagnostics_wait: DiagnosticsWait) -> Self {
+    /// Uses a shorter limit for loading a project.
+    pub fn with_cold_start(limit: Duration) -> Self {
         Self::with_config(DaemonConfig {
-            diagnostics_wait,
+            wait_limits: WaitLimits {
+                cold_start: Some(limit),
+                ..WaitLimits::default()
+            },
             ..DaemonConfig::default()
         })
     }
@@ -194,11 +244,22 @@ impl Daemon {
 
     /// Sends a request in the background. Aborting the returned task cancels it.
     pub fn start(&self, method: &str, params: Value) -> tokio::task::JoinHandle<IpcResponse> {
+        self.start_from(None, method, params)
+    }
+
+    /// Sends a request in the background as a client with the given `PATH`.
+    pub fn start_from(
+        &self,
+        client_path: Option<&Path>,
+        method: &str,
+        params: Value,
+    ) -> tokio::task::JoinHandle<IpcResponse> {
         let state = Arc::clone(&self.state);
         let request = IpcRequest {
             id: 1,
             method: method.to_string(),
             params,
+            client_path: client_path.map(|path| path.display().to_string()),
         };
         self.runtime
             .spawn(async move { state.handle_rpc(request).await })
@@ -246,13 +307,19 @@ impl Drop for Daemon {
 pub struct Cli {
     pub home: TempDir,
     root: PathBuf,
+    indexing_timeout_secs: u64,
 }
 
 impl Cli {
     pub fn new(workspace: &Workspace) -> Self {
+        Self::with_indexing_timeout(workspace, 60)
+    }
+
+    pub fn with_indexing_timeout(workspace: &Workspace, secs: u64) -> Self {
         Self {
             home: TempDir::new().expect("create home"),
             root: workspace.root().to_path_buf(),
+            indexing_timeout_secs: secs,
         }
     }
 
@@ -267,6 +334,10 @@ impl Cli {
             .env("USERNAME", &user)
             .env("USER", &user)
             .env("FASTLSP_STATS_PATH", home.join("stats.json"))
+            .env(
+                "FASTLSP_INDEXING_TIMEOUT_SECS",
+                self.indexing_timeout_secs.to_string(),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -465,7 +536,6 @@ pub mod fake_server {
                         }}),
                     );
                 }
-                "initialized" if self.behavior == "indexing" => progress("begin"),
                 "initialized" if self.behavior == "asks-configuration" => send(&json!({
                     "jsonrpc": "2.0",
                     "id": "configuration",
@@ -476,6 +546,7 @@ pub mod fake_server {
                         { "section": "unknown" }
                     ]}
                 })),
+                "initialized" => self.start_loading(),
                 "textDocument/didOpen" | "textDocument/didChange" => {
                     self.report(uri, version);
                 }
@@ -532,10 +603,30 @@ pub mod fake_server {
                     respond(id, json!({ "kind": "full", "items": [] }));
                 }
                 "textDocument/diagnostic" => {
-                    if self.state.join("finish-indexing").exists() {
+                    respond(id, json!({ "kind": "full", "items": [] }));
+                }
+                // Finds out only now that there are more projects to search.
+                "textDocument/references" if self.behavior == "loads-on-demand" => {
+                    let first = !self.loaded();
+                    if first {
+                        progress("begin");
+                    }
+                    respond(id, self.references(uri));
+                    if first {
+                        self.signal_loaded();
                         progress("end");
                     }
-                    respond(id, json!({ "kind": "full", "items": [] }));
+                }
+                "textDocument/references" if self.loads() => respond(id, self.references(uri)),
+                "textDocument/documentSymbol" if self.loads() => {
+                    let symbol = json!({
+                        "name": "shared",
+                        "kind": 12,
+                        "range": range(0),
+                        "selectionRange": range(0)
+                    });
+                    let symbols = if self.loaded() { vec![symbol] } else { vec![] };
+                    respond(id, json!(symbols));
                 }
                 "textDocument/documentSymbol" if self.behavior == "crash-once" => {
                     if self.instance == 1 {
@@ -552,10 +643,80 @@ pub mod fake_server {
             }
         }
 
+        /// Whether the server knows only part of the project until it has loaded it.
+        fn loads(&self) -> bool {
+            self.behavior.starts_with("loads")
+        }
+
+        fn loaded(&self) -> bool {
+            self.state.join("loaded").exists()
+        }
+
+        fn signal_loaded(&self) {
+            fs::write(self.state.join("loaded"), "").expect("write state");
+        }
+
+        /// Announces that a project is being loaded in the way of the server being imitated,
+        /// and the end of it once the test creates `finish-indexing`.
+        fn start_loading(&self) {
+            if !matches!(self.behavior.as_str(), "indexing" | "loads") {
+                return;
+            }
+            let root = self.state.ancestors().nth(2).expect("workspace root");
+            let status = |quiescent: bool| {
+                let params = json!({ "health": "ok", "quiescent": quiescent });
+                notify("experimental/serverStatus", params);
+            };
+            let is_rust = root.join("Cargo.toml").exists();
+            let is_python = root.join("pyproject.toml").exists();
+            if is_rust {
+                status(false);
+                // A phase that ends is not the end of loading.
+                progress("begin");
+                progress("end");
+            } else if !is_python {
+                progress("begin");
+            }
+
+            let waiting = Self {
+                behavior: self.behavior.clone(),
+                state: self.state.clone(),
+                instance: self.instance,
+                pulls: self.pulls,
+            };
+            std::thread::spawn(move || {
+                waiting.await_signal("finish-indexing");
+                waiting.signal_loaded();
+                if is_rust {
+                    status(true);
+                } else if is_python {
+                    let message = json!({ "type": 3, "message": "Found 3 source files" });
+                    notify("window/logMessage", message);
+                } else {
+                    progress("end");
+                }
+            });
+        }
+
+        /// The definition and, once the project is loaded, its uses in other files.
+        fn references(&self, uri: &str) -> Value {
+            let (folder, _) = uri.rsplit_once('/').expect("document URI");
+            let mut found = vec![json!({ "uri": uri, "range": range(0) })];
+            if self.loaded() {
+                for (file, line) in [("tests/uses", 3), ("src/uses", 1), ("src/uses", 2)] {
+                    let uri = format!("{folder}/{file}");
+                    found.push(json!({ "uri": uri, "range": range(line) }));
+                }
+            }
+            json!(found)
+        }
+
         fn report(&self, uri: &str, version: Option<i64>) {
             let (folder, name) = uri.rsplit_once('/').expect("document URI");
             match self.behavior.as_str() {
                 "indexing" | "refreshes" | "refreshes-in-flight" => {}
+                // Like a server that has not got to the file yet.
+                "loads" => {}
                 "hybrid" => {
                     publish(uri, None, "borrow of moved value");
                     publish(&format!("{folder}/sibling.ts"), None, "sibling error");
@@ -596,12 +757,16 @@ pub mod fake_server {
         notify("textDocument/publishDiagnostics", params);
     }
 
+    fn range(line: u32) -> Value {
+        json!({
+            "start": { "line": line, "character": 0 },
+            "end": { "line": line, "character": 6 }
+        })
+    }
+
     fn diagnostic(message: &str) -> Value {
         json!({
-            "range": {
-                "start": { "line": 0, "character": 0 },
-                "end": { "line": 0, "character": 6 }
-            },
+            "range": range(0),
             "severity": 1,
             "code": "E0382",
             "source": "fake",

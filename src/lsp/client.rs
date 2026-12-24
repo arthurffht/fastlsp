@@ -1,11 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -21,7 +20,11 @@ use crate::daemon::sync::FileChangeType;
 use crate::error::{FastLspError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
 use crate::lsp::encoding::Position;
-use crate::lsp::uri::normalize_uri;
+use crate::lsp::readiness::{
+    ProgressTracker, ReadinessSignal, ServerReadiness, SERVER_STATUS_CAPABILITY,
+    SERVER_STATUS_METHOD,
+};
+use crate::lsp::uri::{normalize_uri, uri_to_path};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
 pub const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -50,120 +53,25 @@ pub const JSONRPC_ERR_INVALID_REQUEST: i64 = -32600;
 /// Standard JSON-RPC error code: the server does not implement the method.
 pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 
+/// Bounded wait for `textDocument/references`. The first search of a session makes servers
+/// read every file of the project, which takes far longer than any other request.
+pub const REFERENCES_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Bounded wait for all other requests.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Command of the TypeScript servers that passes a request on to `tsserver`.
+const TSSERVER_REQUEST_COMMAND: &str = "typescript.tsserverRequest";
+
+/// `tsserver` requests that together return every diagnostic of a file.
+const TSSERVER_DIAGNOSTIC_REQUESTS: [&str; 3] = [
+    "syntacticDiagnosticsSync",
+    "semanticDiagnosticsSync",
+    "suggestionDiagnosticsSync",
+];
+
 /// Server request announcing that all pulled diagnostics are outdated.
 const DIAGNOSTIC_REFRESH_METHOD: &str = "workspace/diagnostic/refresh";
-
-/// Lifecycle state of an LSP server tracked via `initialize` and `$/progress`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ServerReadiness {
-    Cold,
-    Indexing,
-    Ready,
-}
-
-/// Deterministic `$/progress` state machine: `Cold -> Indexing -> Ready`.
-#[derive(Debug, Clone)]
-pub struct ProgressTracker {
-    state: ServerReadiness,
-    initialized: bool,
-    active_tokens: HashSet<String>,
-    last_message: Option<String>,
-    seen_progress: bool,
-    settle_count: u64,
-    settled_at: Option<Instant>,
-}
-
-impl Default for ProgressTracker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ProgressTracker {
-    pub fn new() -> Self {
-        Self {
-            state: ServerReadiness::Cold,
-            initialized: false,
-            active_tokens: HashSet::new(),
-            last_message: None,
-            seen_progress: false,
-            settle_count: 0,
-            settled_at: None,
-        }
-    }
-
-    pub fn state(&self) -> &ServerReadiness {
-        &self.state
-    }
-
-    pub fn last_message(&self) -> Option<&str> {
-        self.last_message.as_deref()
-    }
-
-    #[cfg(test)]
-    fn active_token_count(&self) -> usize {
-        self.active_tokens.len()
-    }
-
-    /// Returns true once the server has reported any background work.
-    pub fn seen_progress(&self) -> bool {
-        self.seen_progress
-    }
-
-    /// Number of times all reported background work has finished.
-    pub fn settle_count(&self) -> u64 {
-        self.settle_count
-    }
-
-    /// When all reported background work last finished.
-    pub fn settled_at(&self) -> Option<Instant> {
-        self.settled_at
-    }
-
-    /// Marks the server as initialized. If no background indexing tokens are active,
-    /// transitions directly to `Ready`.
-    pub fn on_initialized(&mut self) {
-        self.initialized = true;
-        if self.active_tokens.is_empty() {
-            self.state = ServerReadiness::Ready;
-        } else {
-            self.state = ServerReadiness::Indexing;
-        }
-    }
-
-    /// Processes a `$/progress` notification payload.
-    pub fn on_progress(&mut self, token: String, kind: &str, message: Option<String>) {
-        if let Some(msg) = message {
-            self.last_message = Some(msg);
-        }
-
-        match kind {
-            "begin" => {
-                self.seen_progress = true;
-                self.active_tokens.insert(token);
-                self.state = ServerReadiness::Indexing;
-            }
-            "report" => {
-                self.seen_progress = true;
-                self.active_tokens.insert(token);
-                self.state = ServerReadiness::Indexing;
-            }
-            "end" => {
-                if self.active_tokens.remove(&token) && self.active_tokens.is_empty() {
-                    self.settle_count += 1;
-                    self.settled_at = Some(Instant::now());
-                }
-                if self.active_tokens.is_empty() && self.initialized {
-                    self.state = ServerReadiness::Ready;
-                } else if self.active_tokens.is_empty() {
-                    self.state = ServerReadiness::Cold;
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
 /// Returns true when an LSP JSON-RPC error code is transient and safe to retry.
 pub fn is_retryable_lsp_error(code: i64) -> bool {
@@ -431,6 +339,8 @@ pub struct TextDocumentSync {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ServerCapabilities {
     pub diagnostic_provider: bool,
+    /// The server passes requests on to `tsserver`, see [`TSSERVER_REQUEST_COMMAND`].
+    pub tsserver_requests: bool,
     pub text_document_sync: TextDocumentSync,
 }
 
@@ -440,6 +350,9 @@ impl ServerCapabilities {
         let caps = &result["capabilities"];
         Self {
             diagnostic_provider: is_provided(&caps["diagnosticProvider"]),
+            tsserver_requests: caps["executeCommandProvider"]["commands"]
+                .as_array()
+                .is_some_and(|commands| commands.iter().any(|c| c == TSSERVER_REQUEST_COMMAND)),
             text_document_sync: parse_text_document_sync(&caps["textDocumentSync"]),
         }
     }
@@ -557,11 +470,10 @@ pub struct LspClient {
     connection: Arc<Connection>,
     next_id: AtomicU64,
     capabilities: ServerCapabilities,
-    /// Set when the server rejects `textDocument/diagnostic` despite announcing it.
+    /// Set when the server rejects requests for diagnostics despite announcing them.
     pull_diagnostics_unsupported: AtomicBool,
     initialized_at: Instant,
     retry_policy: RetryPolicy,
-    request_timeout: Duration,
     logger: FileLogger,
     language: Language,
 }
@@ -582,6 +494,9 @@ impl LspClient {
     ) -> Result<Self> {
         let (program, args) = server.launch_command();
         let mut cmd = Command::new(&program);
+        if let Some(path) = &server.path_env {
+            cmd.env("PATH", path);
+        }
         cmd.args(&args)
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
@@ -637,7 +552,9 @@ impl LspClient {
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::with_workspace_root(
                 diagnostics_root.to_path_buf(),
             ))),
-            progress: Mutex::new(ProgressTracker::new()),
+            progress: Mutex::new(ProgressTracker::new(ReadinessSignal::for_preset(
+                server.known_preset_id(),
+            ))),
             diagnostic_refreshes: AtomicU64::new(0),
             activity: watch::Sender::new(0),
             logger: logger.clone(),
@@ -697,7 +614,6 @@ impl LspClient {
             pull_diagnostics_unsupported: AtomicBool::new(false),
             initialized_at: Instant::now(),
             retry_policy: RetryPolicy::default(),
-            request_timeout: Duration::from_secs(20),
             logger,
             language,
         };
@@ -730,10 +646,14 @@ impl LspClient {
     }
 
     pub fn readiness(&self) -> ServerReadiness {
-        self.progress().state().clone()
+        self.progress().state()
     }
 
-    /// Returns a snapshot of the server's `$/progress` state.
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Returns a snapshot of what the server reported about its background work.
     pub fn progress(&self) -> ProgressTracker {
         self.connection
             .progress
@@ -776,9 +696,10 @@ impl LspClient {
         self.connection.alive.load(Ordering::SeqCst)
     }
 
-    /// Returns true when `textDocument/diagnostic` was announced and has not been rejected.
+    /// Returns true when the server announced a way to request diagnostics and has not
+    /// rejected such a request.
     pub fn supports_pull_diagnostics(&self) -> bool {
-        self.capabilities.diagnostic_provider
+        (self.capabilities.diagnostic_provider || self.capabilities.tsserver_requests)
             && !self.pull_diagnostics_unsupported.load(Ordering::Relaxed)
     }
 
@@ -836,15 +757,21 @@ impl LspClient {
                     "documentSymbol": {
                         "hierarchicalDocumentSymbolSupport": true
                     }
+                },
+                "experimental": {
+                    SERVER_STATUS_CAPABILITY: true
                 }
             }
         });
 
-        let init_result = self.send_request_once("initialize", params).await?;
+        let init_result = self
+            .send_request_once("initialize", params, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
         self.notify("initialized", json!({})).await?;
 
+        let capabilities = ServerCapabilities::from_initialize_result(&init_result);
         if let Ok(mut tracker) = self.connection.progress.lock() {
-            tracker.on_initialized();
+            tracker.on_initialized(capabilities.diagnostic_provider);
         }
         self.logger
             .info("lsp:client", "initialized language server");
@@ -854,10 +781,16 @@ impl LspClient {
     /// Sends a JSON-RPC request with bounded exponential backoff retry on
     /// `-32801` (`ContentModified`) and `-32802` (`ServerCancelled`).
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_within(method, params, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Like [`Self::request`] with another limit for each attempt.
+    async fn request_within(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
-            match self.send_request_once(method, params.clone()).await {
+            match self.send_request_once(method, params.clone(), limit).await {
                 Ok(val) => return Ok(val),
                 Err(FastLspError::LspRpc { code, message })
                     if is_retryable_lsp_error(code) && attempt < self.retry_policy.max_attempts =>
@@ -877,7 +810,12 @@ impl LspClient {
         }
     }
 
-    async fn send_request_once(&self, method: &str, params: Value) -> Result<Value> {
+    async fn send_request_once(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let rx = self.connection.register(id)?;
         let message = json!({
@@ -891,7 +829,7 @@ impl LspClient {
             return Err(err);
         }
 
-        match timeout(self.request_timeout, rx).await {
+        match timeout(limit, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(FastLspError::Protocol(format!(
                 "response channel dropped for '{method}'"
@@ -900,7 +838,7 @@ impl LspClient {
                 self.connection.unregister(id);
                 Err(FastLspError::Timeout(format!(
                     "LSP request '{method}' timed out after {}s",
-                    self.request_timeout.as_secs()
+                    limit.as_secs()
                 )))
             }
         }
@@ -1021,19 +959,10 @@ impl LspClient {
             }
         }
 
-        let resp = match self.request("textDocument/diagnostic", params).await {
-            Err(FastLspError::LspRpc { code, message })
-                if matches!(
-                    code,
-                    JSONRPC_ERR_METHOD_NOT_FOUND | JSONRPC_ERR_INVALID_REQUEST
-                ) =>
-            {
-                self.pull_diagnostics_unsupported
-                    .store(true, Ordering::Relaxed);
-                return Err(FastLspError::LspRpc { code, message });
-            }
-            other => other?,
-        };
+        let resp = self
+            .request("textDocument/diagnostic", params)
+            .await
+            .inspect_err(|err| self.note_rejected_pull(err))?;
         let canonical = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
         let kind = resp.get("kind").and_then(Value::as_str).unwrap_or("full");
         let result_id = resp
@@ -1056,6 +985,55 @@ impl LspClient {
             let result_id = result_id.filter(|_| self.diagnostic_refreshes() == refreshes);
             store.update_pull(canonical, result_id, items);
         }
+        Ok(())
+    }
+
+    /// Remembers a server that turns out not to support requests for diagnostics.
+    fn note_rejected_pull(&self, err: &FastLspError) {
+        if let FastLspError::LspRpc {
+            code: JSONRPC_ERR_METHOD_NOT_FOUND | JSONRPC_ERR_INVALID_REQUEST,
+            ..
+        } = err
+        {
+            self.pull_diagnostics_unsupported
+                .store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks `tsserver` for all diagnostics of `uri` and records them as the complete report.
+    ///
+    /// The diagnostics that TypeScript servers push arrive in several parts without telling
+    /// which one is the last, and the first part is usually empty. `tsserver` answers these
+    /// requests only after it has loaded the project and analyzed the synced content.
+    pub async fn pull_tsserver_diagnostics(&self, uri: &str) -> Result<()> {
+        let file = uri_to_path(uri)?.to_string_lossy().replace('\\', "/");
+        let ask = |request: &'static str| {
+            self.request(
+                "workspace/executeCommand",
+                json!({
+                    "command": TSSERVER_REQUEST_COMMAND,
+                    "arguments": [request, { "file": file }]
+                }),
+            )
+        };
+        let [syntactic, semantic, suggestion] = TSSERVER_DIAGNOSTIC_REQUESTS;
+        let replies = tokio::try_join!(ask(syntactic), ask(semantic), ask(suggestion))
+            .inspect_err(|err| self.note_rejected_pull(err))?;
+
+        let canonical = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+        let mut items = Vec::new();
+        for reply in [replies.0, replies.1, replies.2] {
+            let Some(body) = reply.get("body").and_then(Value::as_array) else {
+                return Err(FastLspError::Protocol(
+                    "tsserver returned no diagnostics".to_string(),
+                ));
+            };
+            items.extend(
+                body.iter()
+                    .filter_map(|v| DiagnosticItem::from_tsserver_value(canonical.clone(), v)),
+            );
+        }
+        self.lock_diagnostics()?.update_complete(canonical, items);
         Ok(())
     }
 
@@ -1082,13 +1060,14 @@ impl LspClient {
     }
 
     pub async fn references(&self, uri: &str, pos: Position, include_decl: bool) -> Result<Value> {
-        self.request(
+        self.request_within(
             "textDocument/references",
             json!({
                 "textDocument": { "uri": uri },
                 "position": { "line": pos.line, "character": pos.character },
                 "context": { "includeDeclaration": include_decl }
             }),
+            REFERENCES_TIMEOUT,
         )
         .await
     }
@@ -1109,7 +1088,7 @@ impl LspClient {
         if self.is_alive() {
             let _ = timeout(
                 LSP_SHUTDOWN_REQUEST_TIMEOUT,
-                self.send_request_once("shutdown", Value::Null),
+                self.send_request_once("shutdown", Value::Null, LSP_SHUTDOWN_REQUEST_TIMEOUT),
             )
             .await;
             let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, self.notify("exit", Value::Null)).await;
@@ -1183,6 +1162,14 @@ async fn dispatch_incoming_message(
                 "result": result
             });
             let _ = connection.write(&response).await;
+            if method == "window/workDoneProgress/create" {
+                if let (Some(token), Ok(mut tracker)) =
+                    (progress_token(&params), connection.progress.lock())
+                {
+                    tracker.on_progress_created(token);
+                }
+                connection.signal_activity();
+            }
             if method == DIAGNOSTIC_REFRESH_METHOD {
                 if let Ok(mut store) = connection.diagnostics.lock() {
                     store.invalidate_pull_results();
@@ -1226,6 +1213,15 @@ async fn dispatch_incoming_message(
     }
 }
 
+/// Returns the progress token in `params`, which may be a string or a number.
+fn progress_token(params: &Value) -> Option<String> {
+    match params.get("token")? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn handle_notification(method: &str, params: &Value, connection: &Connection) {
     match method {
         "textDocument/publishDiagnostics" => {
@@ -1247,30 +1243,37 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             if let Ok(mut store) = connection.diagnostics.lock() {
                 store.update_push(canonical_uri, version, items);
             }
+            if let Ok(mut tracker) = connection.progress.lock() {
+                tracker.on_diagnostics_published();
+            }
             connection.signal_activity();
         }
         "$/progress" => {
-            let token = match params.get("token") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                _ => return,
+            let Some(token) = progress_token(params) else {
+                return;
             };
-            let val = params.get("value").unwrap_or(&Value::Null);
-            let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
-            let msg = val
-                .get("message")
-                .or_else(|| val.get("title"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-
+            let kind = params["value"]["kind"].as_str().unwrap_or_default();
             if let Ok(mut tracker) = connection.progress.lock() {
-                tracker.on_progress(token, kind, msg);
+                tracker.on_progress(token, kind);
+            }
+            connection.signal_activity();
+        }
+        SERVER_STATUS_METHOD => {
+            if let Ok(mut tracker) = connection.progress.lock() {
+                tracker.on_server_status(params);
             }
             connection.signal_activity();
         }
         "window/logMessage" | "window/showMessage" => {
             if let Some(m) = params.get("message").and_then(Value::as_str) {
                 connection.logger.info("lsp:notify", m);
+                let ended_loading = connection
+                    .progress
+                    .lock()
+                    .is_ok_and(|mut tracker| tracker.on_log_message(m));
+                if ended_loading {
+                    connection.signal_activity();
+                }
             }
         }
         _ => {}
@@ -1316,37 +1319,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_state_machine_cold_indexing_ready() {
-        let mut tracker = ProgressTracker::new();
-        assert_eq!(tracker.state(), &ServerReadiness::Cold);
-
-        tracker.on_progress("tok1".to_string(), "begin", Some("Indexing".to_string()));
-        assert_eq!(tracker.state(), &ServerReadiness::Indexing);
-        assert_eq!(tracker.active_token_count(), 1);
-
-        tracker.on_initialized();
-        // Still indexing until tok1 finishes
-        assert_eq!(tracker.state(), &ServerReadiness::Indexing);
-
-        tracker.on_progress("tok2".to_string(), "begin", Some("Building".to_string()));
-        assert_eq!(tracker.active_token_count(), 2);
-
-        tracker.on_progress("tok1".to_string(), "end", None);
-        assert_eq!(tracker.state(), &ServerReadiness::Indexing);
-        assert_eq!(tracker.active_token_count(), 1);
-
-        tracker.on_progress("tok2".to_string(), "end", None);
-        assert_eq!(tracker.state(), &ServerReadiness::Ready);
-        assert_eq!(tracker.active_token_count(), 0);
-
-        // Only the end of the last active token counts as settling.
-        assert_eq!(tracker.settle_count(), 1);
-        assert!(tracker.settled_at().is_some());
-        tracker.on_progress("unknown".to_string(), "end", None);
-        assert_eq!(tracker.settle_count(), 1);
-    }
-
-    #[test]
     fn server_capabilities_parse_all_announced_forms() {
         let parse = |caps: Value| {
             ServerCapabilities::from_initialize_result(&json!({ "capabilities": caps }))
@@ -1389,6 +1361,9 @@ mod tests {
                 save_include_text: true,
             }
         );
+        assert!(!detailed.tsserver_requests);
+        let commands = json!({ "commands": ["_other", "typescript.tsserverRequest"] });
+        assert!(parse(json!({ "executeCommandProvider": commands })).tsserver_requests);
         let no_save = parse(json!({ "textDocumentSync": { "change": 1, "save": false } }));
         assert!(!no_save.text_document_sync.save);
     }

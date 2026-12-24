@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -20,6 +21,7 @@ use crate::install::{
     run_install_full, ClientTarget, InstallOptions, PrintConfigFormat,
 };
 use crate::ipc::ipc_endpoint_display;
+use crate::lsp::uri::strip_windows_verbatim_prefix;
 use crate::mcp::stdio::run_mcp_stdio;
 use crate::stats::{
     format_stats_table, load_default_ledger, record_tool_invocation, reset_default_ledger,
@@ -27,15 +29,29 @@ use crate::stats::{
 use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::hook::execute_hook;
-use crate::tools::impact::{execute_impact, format_impact_text};
+use crate::tools::impact::{
+    execute_impact, format_impact_text, ImpactOptions, DEFAULT_IMPACT_LIMIT,
+};
 use crate::tools::outline::{execute_outline, format_outline_text};
-use crate::tools::ToolBackend;
+use crate::tools::path_filter::split_patterns;
+use crate::tools::{ToolBackend, INDEXING_WARNING};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
 use crate::update::{is_newer, passive_latest_version, run_update};
 
+/// Exit code of commands whose result may be incomplete because the language server had not
+/// finished loading the project. Errors exit with 1 and invalid arguments with 2.
+pub const EXIT_INCOMPLETE: u8 = 3;
+
 /// Persistent, sub-50ms polyglot LSP daemon and MCP server.
 #[derive(Debug, Parser)]
-#[command(name = "fastlsp", version, about, long_about = None)]
+#[command(
+    name = "fastlsp",
+    version,
+    about,
+    long_about = None,
+    after_help = "Exit codes: 0 success, 1 error, 2 invalid arguments, \
+                  3 incomplete result (language server still indexing)"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -55,8 +71,8 @@ pub enum Commands {
     /// Retrieve prioritized diagnostics for a file or directory (capped to top 20).
     Check(CheckArgs),
 
-    /// Find references and call-site impact for a symbol (capped to 30).
-    Impact(SymbolQueryArgs),
+    /// Find all references to a symbol, counted per file with production code first.
+    Impact(ImpactArgs),
 
     /// Inspect hover signature, definition, and surrounding context for a symbol.
     Context(SymbolQueryArgs),
@@ -127,6 +143,32 @@ pub struct CheckArgs {
     /// Output structured JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ImpactArgs {
+    #[command(flatten)]
+    pub query: SymbolQueryArgs,
+
+    /// Report only the number of references per file.
+    #[arg(long)]
+    pub summary_only: bool,
+
+    /// Keep only matching files: glob, path prefix or part of a path (comma-separated or repeated).
+    #[arg(long, value_name = "PATTERN")]
+    pub path_filter: Vec<String>,
+
+    /// Leave out matching files, with the same patterns as --path-filter.
+    #[arg(long, value_name = "PATTERN")]
+    pub exclude: Vec<String>,
+
+    /// Maximum number of reference lines.
+    #[arg(long, default_value_t = DEFAULT_IMPACT_LIMIT)]
+    pub limit: usize,
+
+    /// Number of reference lines to skip.
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
 }
 
 #[derive(Debug, Args)]
@@ -265,7 +307,7 @@ struct DoctorReport {
 }
 
 /// Executes the parsed CLI subcommand.
-pub async fn run() -> Result<()> {
+pub async fn run() -> Result<ExitCode> {
     #[cfg(windows)]
     let cli = {
         use std::io::IsTerminal;
@@ -279,21 +321,35 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Check(args) => return handle_check(args).await,
+        Commands::Impact(args) => return handle_impact(args).await,
+        Commands::Context(args) => return handle_context(args).await,
+        Commands::Outline(args) => return handle_outline(args).await,
         Commands::Mcp => run_mcp_stdio().await,
         Commands::Daemon(args) => handle_daemon(args).await,
         Commands::Stop(args) => handle_stop(args.json).await,
         Commands::Doctor(args) => handle_doctor(args).await,
-        Commands::Check(args) => handle_check(args).await,
-        Commands::Impact(args) => handle_impact(args).await,
-        Commands::Context(args) => handle_context(args).await,
-        Commands::Outline(args) => handle_outline(args).await,
         Commands::Hook(args) => execute_hook(&args.file).await,
         Commands::Bench(args) => handle_bench(args).await,
         Commands::Install(args) => handle_install(args),
         Commands::Stats(args) => handle_stats(args),
         Commands::Ui(args) => run_ui_server(args.port, args.no_open, args.browser).await,
         Commands::Update(args) => run_update(args.check).await,
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Prints the result of a tool and returns the matching exit code.
+fn print_result(output: &str, json: bool, indexing: bool) -> ExitCode {
+    println!("{output}");
+    if !indexing {
+        return ExitCode::SUCCESS;
     }
+    if json {
+        // The text report already contains the warning. JSON has a flag, which is easy to miss.
+        eprintln!("{INDEXING_WARNING}");
+    }
+    ExitCode::from(EXIT_INCOMPLETE)
 }
 
 async fn handle_stop(json: bool) -> Result<()> {
@@ -414,10 +470,11 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         let langs = srv.languages.join(",");
         if let Some(path) = &srv.resolved_path {
             println!(
-                "  [OK]      {:<28} ({:<21}) -> {}",
+                "  [OK]      {:<28} ({:<21}) -> {} [{}]",
                 srv.preset_id,
                 langs,
-                path.display()
+                strip_windows_verbatim_prefix(&path.to_string_lossy()),
+                srv.source.map_or("unknown", |source| source.label())
             );
         } else {
             println!(
@@ -436,7 +493,7 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     Ok(())
 }
 
-async fn handle_check(args: CheckArgs) -> Result<()> {
+async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let target_file = resolve_check_target(args.path.as_deref())
         .ok()
@@ -455,14 +512,21 @@ async fn handle_check(args: CheckArgs) -> Result<()> {
         started.elapsed(),
         output.len() as u64 + 1,
     );
-    println!("{output}");
-    Ok(())
+    Ok(print_result(&output, args.json, summary.indexing))
 }
 
-async fn handle_impact(args: SymbolQueryArgs) -> Result<()> {
+async fn handle_impact(args: ImpactArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
-    let summary = execute_impact(&backend, &args.file, &args.symbol, args.line).await?;
+    let options = ImpactOptions {
+        limit: args.limit,
+        offset: args.offset,
+        summary_only: args.summary_only,
+        path_filter: split_patterns(&args.path_filter),
+        exclude: split_patterns(&args.exclude),
+    };
+    let args = args.query;
+    let summary = execute_impact(&backend, &args.file, &args.symbol, args.line, &options).await?;
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
     } else {
@@ -474,11 +538,10 @@ async fn handle_impact(args: SymbolQueryArgs) -> Result<()> {
         started.elapsed(),
         output.len() as u64 + 1,
     );
-    println!("{output}");
-    Ok(())
+    Ok(print_result(&output, args.json, summary.indexing))
 }
 
-async fn handle_context(args: SymbolQueryArgs) -> Result<()> {
+async fn handle_context(args: SymbolQueryArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let summary = execute_context(&backend, &args.file, &args.symbol, args.line).await?;
@@ -493,11 +556,10 @@ async fn handle_context(args: SymbolQueryArgs) -> Result<()> {
         started.elapsed(),
         output.len() as u64 + 1,
     );
-    println!("{output}");
-    Ok(())
+    Ok(print_result(&output, args.json, summary.indexing))
 }
 
-async fn handle_outline(args: OutlineArgs) -> Result<()> {
+async fn handle_outline(args: OutlineArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let summary = execute_outline(&backend, &args.file).await?;
@@ -512,8 +574,7 @@ async fn handle_outline(args: OutlineArgs) -> Result<()> {
         started.elapsed(),
         output.len() as u64 + 1,
     );
-    println!("{output}");
-    Ok(())
+    Ok(print_result(&output, args.json, summary.indexing))
 }
 
 fn handle_stats(args: StatsArgs) -> Result<()> {
@@ -663,6 +724,41 @@ mod tests {
             }
             _ => panic!("expected Ui subcommand"),
         }
+    }
+
+    #[test]
+    fn parses_impact_options() {
+        let parse = |args: &[&str]| {
+            let args = [&["fastlsp", "impact", "a.py", "main"], args].concat();
+            match Cli::try_parse_from(args).unwrap().command {
+                Commands::Impact(args) => args,
+                _ => panic!("expected Impact subcommand"),
+            }
+        };
+        let args = parse(&[]);
+        assert_eq!((args.limit, args.offset), (DEFAULT_IMPACT_LIMIT, 0));
+        assert!(!args.summary_only && args.path_filter.is_empty());
+
+        let args = parse(&[
+            "--summary-only",
+            "--exclude",
+            "docs_src,tests",
+            "--exclude",
+            "*.md",
+            "--path-filter",
+            "app/",
+            "--limit",
+            "5",
+            "--offset",
+            "10",
+            "--line",
+            "3",
+            "--json",
+        ]);
+        assert!(args.summary_only && args.query.json);
+        assert_eq!(split_patterns(&args.exclude), ["docs_src", "tests", "*.md"]);
+        assert_eq!(args.path_filter, ["app/"]);
+        assert_eq!((args.limit, args.offset, args.query.line), (5, 10, Some(3)));
     }
 
     #[test]

@@ -1,14 +1,15 @@
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::error::{FastLspError, Result};
+use crate::error::Result;
 use crate::lsp::encoding::Position;
-use crate::lsp::fuzzy::locate_symbol_1based;
 use crate::lsp::uri::uri_to_path;
-use crate::tools::{confine_to_current_workspace, format_uri_display, SourceLines, ToolBackend};
+use crate::tools::{
+    confine_symbol_query, finish_report, format_uri_display, is_indexing, resolved_symbol,
+    SourceLines, ToolBackend,
+};
 
 /// Normalized definition location returned by `context`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,24 +33,20 @@ pub struct ContextSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hover: Option<String>,
     pub definitions: Vec<DefinitionLocation>,
+    /// The server had not loaded the project yet.
+    #[serde(default)]
+    pub indexing: bool,
 }
 
-/// Executes `context` by first locating `(line, col)` via `src/lsp/fuzzy.rs`
-/// before requesting LSP `hover` and `definition`.
+/// Executes `context`: the daemon locates `symbol` with `src/lsp/fuzzy.rs` and requests its
+/// LSP `hover` and `definition`.
 pub async fn execute_context(
     backend: &ToolBackend,
     file: &Path,
     symbol: &str,
     line_hint: Option<u32>,
 ) -> Result<ContextSummary> {
-    let (abs, workspace_root) = confine_to_current_workspace(file)?;
-    let content = fs::read_to_string(&abs)?;
-    let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
-        FastLspError::SymbolNotFound {
-            symbol: symbol.to_string(),
-            file: abs.display().to_string(),
-        }
-    })?;
+    let (abs, workspace_root) = confine_symbol_query(file, symbol)?;
 
     let resp = backend
         .request(
@@ -58,7 +55,7 @@ pub async fn execute_context(
                 "file": abs.display().to_string(),
                 "workspace_root": workspace_root.display().to_string(),
                 "symbol": symbol,
-                "line_hint": located.line + 1
+                "line_hint": line_hint
             }),
             true,
         )
@@ -70,10 +67,7 @@ pub async fn execute_context(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let origin_position = Position {
-        line: located.line,
-        character: located.utf16_col,
-    };
+    let (symbol, origin_position) = resolved_symbol(&resp, symbol)?;
 
     let hover = extract_hover_text(resp.get("hover").unwrap_or(&Value::Null));
     let definitions = extract_definitions(
@@ -82,11 +76,12 @@ pub async fn execute_context(
     );
 
     Ok(ContextSummary {
-        symbol: symbol.to_string(),
+        symbol,
         origin_uri,
         origin_position,
         hover,
         definitions,
+        indexing: is_indexing(&resp),
     })
 }
 
@@ -238,7 +233,7 @@ pub fn format_context_text(summary: &ContextSummary) -> String {
         }
     }
 
-    sections.join("\n\n")
+    finish_report(vec![sections.join("\n\n")], summary.indexing)
 }
 
 #[cfg(test)]

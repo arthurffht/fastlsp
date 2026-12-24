@@ -106,7 +106,7 @@ Ten consecutive agent coding cycles (`check` + `outline` + `impact` vs. baseline
 | Tokens: full file → `outline` | 10,922 → **939** | 49,770 → **3,779** | 25,880 → **8,369** |
 | Tokens: `git grep` → `impact` | 2,266 → **1,443** | 29,141 → **718** | 25,392 → **941** |
 
-- Repeat and warm single-call times are medians of 5 runs; MCP schema for all four tools is ~268 tokens.
+- Repeat and warm single-call times are medians of 5 runs; MCP schema for all four tools is ~369 tokens.
 - Reproduce locally with [`bench/whole_task.sh`](bench/whole_task.sh) / [`bench/whole_task.ps1`](bench/whole_task.ps1) or `fastlsp bench`. Full pinned commits, hardware, p95 values, and RSS live in [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ## Usage
@@ -129,7 +129,7 @@ Use `fastlsp install --print-config json|toml` or `fastlsp install --client <nam
 | Tool | Returns |
 | --- | --- |
 | `check` | Diagnostics for a file or workspace, errors first, up to 20 |
-| `impact` | References and call sites of a symbol, up to 30 |
+| `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`) |
 | `context` | Type signature, documentation and definition of a symbol |
 | `outline` | Symbols in a file with their line ranges |
 

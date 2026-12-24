@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{
     default_global_config_path, find_executable_in_dir, load_global_config, parse_repo_config,
-    resolve_in_path, resolve_server,
+    resolve_in_path, resolve_server, SearchPath,
 };
 use crate::daemon::root::Language;
 use crate::error::Result;
@@ -102,9 +102,13 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
         // 2. Measure warm `fastlsp check` if LSP is installed and a target source file exists.
         let global_cfg = load_global_config(&default_global_config_path()).unwrap_or_default();
         let repo_cfg = load_repo_config_best_effort(&repo.root, &global_cfg);
-        if let Ok(resolved) =
-            resolve_server(repo.language, &repo.root, &global_cfg, repo_cfg.as_ref())
-        {
+        if let Ok(resolved) = resolve_server(
+            repo.language,
+            &repo.root,
+            &global_cfg,
+            repo_cfg.as_ref(),
+            &SearchPath::from_env(None),
+        ) {
             lsp_preset = Some(resolved.preset_id);
             lsp_available = true;
 

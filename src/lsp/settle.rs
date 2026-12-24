@@ -4,14 +4,60 @@ use std::time::{Duration, Instant};
 
 use tokio::time::timeout;
 
+use crate::daemon::root::Language;
 use crate::error::{FastLspError, Result};
-use crate::lsp::client::{LspClient, ServerReadiness};
+use crate::lsp::client::LspClient;
+use crate::lsp::readiness::{QueryScope, ReadinessSignal};
 
 /// Extra time for a push that trails a pull response or the end of background work.
 const TRAILING_PUSH_GRACE: Duration = Duration::from_millis(250);
 
 /// Limit on pulls repeated for refresh requests, in case a server answers every pull with one.
 const MAX_REFRESH_PULLS: usize = 5;
+
+/// Limit for the first sign of life from a server that has not said anything about loading.
+const SILENT_SERVER_LIMIT: Duration = Duration::from_secs(5);
+
+/// Configured upper bounds on how long requests wait for a language server.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitLimits {
+    /// Limit for a warm server to report on an edited document.
+    pub push: Duration,
+    /// Limit for a server to load the project, or `None` for the default of each language.
+    pub cold_start: Option<Duration>,
+}
+
+impl Default for WaitLimits {
+    fn default() -> Self {
+        Self {
+            push: Duration::from_secs(2),
+            cold_start: None,
+        }
+    }
+}
+
+impl WaitLimits {
+    /// Returns how long requests may wait for a server of `language` to load a project.
+    ///
+    /// The defaults leave room for an answer within the minute that MCP clients commonly
+    /// allow for a call.
+    pub fn cold_start(&self, language: Language) -> Duration {
+        self.cold_start
+            .unwrap_or(Duration::from_secs(match language {
+                // Runs Cargo and build scripts before it can analyze anything.
+                Language::Rust => 30,
+                Language::Go => 20,
+                Language::TypeScript | Language::JavaScript | Language::Python => 15,
+            }))
+    }
+
+    pub fn for_diagnostics(&self, language: Language) -> DiagnosticsWait {
+        DiagnosticsWait {
+            push: self.push,
+            cold_start: self.cold_start(language),
+        }
+    }
+}
 
 /// Upper bounds on how long `check` waits for diagnostics.
 #[derive(Debug, Clone, Copy)]
@@ -20,15 +66,6 @@ pub struct DiagnosticsWait {
     pub push: Duration,
     /// Limit for a starting or indexing server to report on a document for the first time.
     pub cold_start: Duration,
-}
-
-impl Default for DiagnosticsWait {
-    fn default() -> Self {
-        Self {
-            push: Duration::from_secs(2),
-            cold_start: Duration::from_secs(5),
-        }
-    }
 }
 
 /// The synced document version `check` needs diagnostics for.
@@ -43,12 +80,14 @@ pub struct DiagnosticsTarget<'a> {
     pub workspace_wide: bool,
 }
 
-/// Result of the latest `textDocument/diagnostic` attempt.
+/// Result of the latest request for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PullOutcome {
     Unavailable,
     Empty,
     Items,
+    /// The report covers everything the server knows, whether it is empty or not.
+    Complete,
 }
 
 /// Everything the wait decision depends on at one point in time.
@@ -63,6 +102,12 @@ struct Observation {
     push_items: bool,
     /// The server has pushed for any document before.
     session_published: bool,
+    /// Pushed diagnostics are the only source, and one that covers the synced version is
+    /// certain to come.
+    awaiting_push: bool,
+    /// The project is still being loaded, so any diagnostics are preliminary.
+    loading: bool,
+    /// The server is busy, with loading or anything else.
     indexing: bool,
     seen_progress: bool,
     settled_at: Option<Instant>,
@@ -74,6 +119,13 @@ struct Observation {
 impl Observation {
     /// Returns when to stop waiting, or `None` when the stored diagnostics are final.
     fn deadline(&self, started: Instant, wait: &DiagnosticsWait) -> Option<Instant> {
+        if self.loading || self.awaiting_push {
+            return Some(started + wait.cold_start);
+        }
+        if self.pull == PullOutcome::Complete {
+            let unfinished = self.workspace_wide && self.indexing;
+            return unfinished.then(|| started + wait.cold_start);
+        }
         let answered = (self.fresh_push && !self.may_be_cleared())
             || (self.pull == PullOutcome::Items && !self.push_items);
         let starting = started < self.initialized_at + wait.cold_start;
@@ -102,7 +154,8 @@ impl Observation {
         let deadline = match self.pull {
             // Nothing heard from this server yet: it may be loading without saying so.
             PullOutcome::Unavailable if !self.session_published && !self.seen_progress => {
-                (self.sent_at + wait.push).max(self.initialized_at + wait.cold_start)
+                let first_report = wait.cold_start.min(SILENT_SERVER_LIMIT);
+                (self.sent_at + wait.push).max(self.initialized_at + first_report)
             }
             PullOutcome::Unavailable => idle_since + wait.push,
             // Pushed results from an earlier version should be replaced, unless the
@@ -117,8 +170,15 @@ impl Observation {
         Some(deadline.min(started + wait.cold_start + wait.push))
     }
 
-    /// Returns true when the stored diagnostics may be incomplete because of indexing.
+    /// Returns true when the stored diagnostics may be incomplete because the server has not
+    /// finished its work.
     fn is_incomplete(&self) -> bool {
+        if self.loading || self.awaiting_push {
+            return true;
+        }
+        if self.pull == PullOutcome::Complete {
+            return self.workspace_wide && self.indexing;
+        }
         self.indexing && (self.workspace_wide || !self.fresh_push || self.is_empty())
     }
 
@@ -139,14 +199,20 @@ impl LspClient {
     /// Refreshes pulled diagnostics and waits, within bounds, for pushed diagnostics that
     /// cover `target`. Wakes on server activity instead of polling.
     ///
-    /// Returns true when the server is still indexing and has not reported on `target`,
-    /// in which case an empty result does not mean the document is clean.
+    /// Returns true when the server is still indexing or has not reported on `target`, in
+    /// which case an empty result does not mean the document is clean.
     pub async fn settle_diagnostics(
         &self,
         target: &DiagnosticsTarget<'_>,
         wait: &DiagnosticsWait,
     ) -> Result<bool> {
         let started = Instant::now();
+        // Reports made before the project is loaded lack most errors and contain false ones.
+        let deadline = started + wait.cold_start;
+        if !self.wait_until_loaded(QueryScope::File, deadline).await? {
+            return Ok(true);
+        }
+
         let mut activity = self.subscribe_activity();
         let mut settle_count = self.progress().settle_count();
         let mut refreshes = self.diagnostic_refreshes();
@@ -174,7 +240,8 @@ impl LspClient {
             }
 
             let progress = self.progress();
-            let indexing = *progress.state() == ServerReadiness::Indexing;
+            let loading = progress.is_loading(QueryScope::File);
+            let indexing = loading || progress.has_running_work();
             // A pull answered while indexing is outdated once indexing has finished.
             if !indexing
                 && progress.settle_count() != settle_count
@@ -187,14 +254,22 @@ impl LspClient {
 
             let observation = {
                 let store = self.lock_diagnostics()?;
+                let fresh_push =
+                    store.has_fresh_push(target.uri, target.push_baseline, target.version);
+                let published = store.has_push(target.uri);
+                let will_push = match progress.signal() {
+                    // Pyright reports on every version of an open document.
+                    ReadinessSignal::SourceScan => true,
+                    // TypeScript servers stay silent if a clean document stays clean.
+                    ReadinessSignal::ProjectLoad => !published || self.supports_pull_diagnostics(),
+                    ReadinessSignal::ServerStatus | ReadinessSignal::ProgressOnly => false,
+                };
                 Observation {
                     pull,
-                    fresh_push: store.has_fresh_push(
-                        target.uri,
-                        target.push_baseline,
-                        target.version,
-                    ),
-                    published: store.has_push(target.uri),
+                    fresh_push,
+                    awaiting_push: will_push && !fresh_push && pull == PullOutcome::Unavailable,
+                    loading,
+                    published,
                     push_items: store.has_push_items(target.uri),
                     session_published: store.revision() > 0,
                     indexing,
@@ -223,7 +298,12 @@ impl LspClient {
         if !self.supports_pull_diagnostics() {
             return Ok(PullOutcome::Unavailable);
         }
-        let pulled = self.pull_diagnostics(uri).await;
+        let complete = self.capabilities().tsserver_requests;
+        let pulled = if complete {
+            self.pull_tsserver_diagnostics(uri).await
+        } else {
+            self.pull_diagnostics(uri).await
+        };
         if matches!(pulled, Err(FastLspError::ServerExited(_))) {
             return pulled.map(|()| PullOutcome::Unavailable);
         }
@@ -232,6 +312,8 @@ impl LspClient {
         Ok(if pulled.is_err() {
             store.discard_pull(uri);
             PullOutcome::Unavailable
+        } else if complete {
+            PullOutcome::Complete
         } else if store.has_pull_items(uri) {
             PullOutcome::Items
         } else {
@@ -257,6 +339,8 @@ mod tests {
             published: true,
             push_items: false,
             session_published: true,
+            awaiting_push: false,
+            loading: false,
             indexing: false,
             seen_progress: false,
             settled_at: None,
@@ -380,6 +464,67 @@ mod tests {
         seen.indexing = true;
         assert_eq!(seen.deadline(now, &WAIT), None);
         assert!(!seen.is_incomplete());
+    }
+
+    #[test]
+    fn nothing_is_final_while_the_project_is_loading() {
+        let now = Instant::now() + Duration::from_secs(120);
+        for pull in [
+            PullOutcome::Unavailable,
+            PullOutcome::Empty,
+            PullOutcome::Items,
+            PullOutcome::Complete,
+        ] {
+            let mut seen = warm(now, pull);
+            seen.loading = true;
+            seen.indexing = true;
+            seen.fresh_push = true;
+            seen.push_items = true;
+            assert_eq!(seen.deadline(now, &WAIT), Some(now + WAIT.cold_start));
+            assert!(seen.is_incomplete());
+        }
+    }
+
+    #[test]
+    fn missing_report_of_a_server_that_always_pushes_is_not_a_clean_result() {
+        let now = Instant::now() + Duration::from_secs(120);
+        let mut seen = warm(now, PullOutcome::Unavailable);
+        seen.awaiting_push = true;
+        assert_eq!(seen.deadline(now, &WAIT), Some(now + WAIT.cold_start));
+        assert!(seen.is_incomplete());
+
+        seen.awaiting_push = false;
+        seen.fresh_push = true;
+        assert_eq!(seen.deadline(now, &WAIT), None);
+        assert!(!seen.is_incomplete());
+    }
+
+    #[test]
+    fn complete_report_is_final_at_once() {
+        let now = Instant::now() + Duration::from_secs(120);
+        let mut seen = warm(now, PullOutcome::Complete);
+        // Outdated pushes and work on other files do not matter for a single file.
+        seen.push_items = true;
+        seen.indexing = true;
+        assert_eq!(seen.deadline(now, &WAIT), None);
+        assert!(!seen.is_incomplete());
+
+        seen.workspace_wide = true;
+        assert_eq!(seen.deadline(now, &WAIT), Some(now + WAIT.cold_start));
+        assert!(seen.is_incomplete());
+        seen.indexing = false;
+        assert_eq!(seen.deadline(now, &WAIT), None);
+        assert!(!seen.is_incomplete());
+    }
+
+    #[test]
+    fn cold_start_limit_depends_on_the_language_unless_configured() {
+        let mut limits = WaitLimits::default();
+        assert!(limits.cold_start(Language::Rust) > limits.cold_start(Language::Python));
+        limits.cold_start = Some(Duration::from_secs(1));
+        for language in [Language::Rust, Language::Python] {
+            assert_eq!(limits.cold_start(language), Duration::from_secs(1));
+        }
     }
 
     #[test]
