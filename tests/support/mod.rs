@@ -320,8 +320,10 @@ pub fn messages(summary: &DiagnosticsSummary) -> Vec<&str> {
         .collect()
 }
 
+/// Polls until `done`. The limit only catches hangs: a busy machine can take many seconds to
+/// launch a test binary that was just built.
 pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(25));
@@ -409,7 +411,7 @@ pub mod fake_server {
 
         /// Blocks until the test creates the state file `name`.
         fn await_signal(&self, name: &str) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(60);
             while !self.state.join(name).exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
