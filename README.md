@@ -10,24 +10,38 @@
 - **Deadlock-free daemon**: dedicated background `stderr` drain on every LSP child process, rotating log files (silent `stderr` during `fastlsp mcp`), LRU workspace eviction (max 3 warm workspaces), 15-minute idle TTL, and per-child RSS watchdog.
 - **Monorepo & git worktree aware**: resolves workspaces by `(nearest_manifest_root, language)` and tracks git `HEAD` switches automatically.
 
+Landing page: [arthurffht.github.io/fastlsp](https://arthurffht.github.io/fastlsp/)
+
+![fastlsp demo: cold cargo check vs warm fastlsp check on BurntSushi/ripgrep](https://arthurffht.github.io/fastlsp/fastlsp-demo.gif)
+
 ---
 
 ## Measured Benchmarks
 
-All numbers below are real measurements recorded on **Windows 11 Pro (Build 26340, AMD64)**, **Intel Core i7-3770 (4C/8T @ 3.40 GHz)**, **15.89 GB RAM**, `rustc 1.100.1`, `rust-analyzer 1.100.1`, `fastlsp 0.1.0` (`1.32 MiB` binary). Full methodology, process-tree RSS, skipped targets, and pinned SHAs are documented in [`bench/RESULTS.md`](bench/RESULTS.md).
+All numbers below are real measurements: Rust targets were recorded on **Windows 11 x64** (**Intel Core i7-3770**, `rust-analyzer 1.100.1`) and Python/TypeScript targets on **Linux x86_64** (**Intel Xeon**, `pyright-langserver` and `typescript-language-server`). Full methodology, process-tree RSS, and pinned SHAs are documented in [`bench/RESULTS.md`](bench/RESULTS.md).
 
-| Benchmark | Baseline | Warm `fastlsp` | Improvement |
-| --- | ---: | ---: | ---: |
-| `self` diagnostics (`fastlsp bench`, IPC median) | 297.1 ms (`cargo check`) | **3.2 ms** | **92.0x faster** |
-| `self` diagnostics (CLI subprocess, 5-run median) | 36,409.3 ms cold / 284.5 ms incr. | **20.5 ms** (p95: 23.5 ms) | **1,777x** cold / **13.9x** incr. |
-| `ripgrep` diagnostics (CLI subprocess, 5-run median) | 24,131.2 ms cold / 361.9 ms incr. | **23.0 ms** (p95: 23.5 ms) | **1,047x** cold / **15.7x** incr. |
-| `self` outline (`src/cli.rs`) vs. full file read | 15,420 B (~3,855 tok) | **2,233 B (~559 tok)** in 26.7 ms | **85.5% fewer tokens** |
-| `ripgrep` outline (`searcher/mod.rs`) vs. full file read | 43,685 B (~10,922 tok) | **3,754 B (~939 tok)** in 27.5 ms | **91.4% fewer tokens** |
-| `self` impact (`FastLspError`) vs. `git grep` | 11,334 B (~2,834 tok) | **2,874 B (~719 tok)** in 38.0 ms | **74.6% fewer tokens** |
-| `ripgrep` impact (`Searcher`) vs. `git grep` | 9,062 B (~2,266 tok) | **5,770 B (~1,443 tok)** in 46.4 ms | **36.3% fewer tokens** |
-| MCP stdio `initialize` (5-run median / p95) | — | **16.2 ms** / **18.6 ms** | Non-blocking startup |
-| MCP `tools/list` schema footprint | — | **4 tools / 1,072 chars (~268 tok)** | Minimal context overhead |
-| Daemon steady-state RSS | — | **7.4–8.0 MB** | Negligible resident memory |
+| Benchmark | Target / Platform | Baseline | Warm `fastlsp` | Improvement |
+| --- | --- | ---: | ---: | ---: |
+| `self` diagnostics (`fastlsp bench`, IPC median) | Rust · Windows x64 | 297.1 ms (`cargo check`) | **3.2 ms** | **92.0x faster** |
+| `self` diagnostics (CLI subprocess, 5-run median) | Rust · Windows x64 | 36,409.3 ms cold / 284.5 ms incr. | **20.5 ms** (p95: 23.5 ms) | **1,777x** cold / **13.9x** incr. |
+| `ripgrep` diagnostics (CLI subprocess, 5-run median) | Rust · `BurntSushi/ripgrep @ 496a9db8` · Windows x64 | 24,131.2 ms cold / 361.9 ms incr. `cargo check` | **23.0 ms** (p95: 23.5 ms) | **1,047x** cold / **15.7x** incr. |
+| `fastapi` diagnostics (CLI subprocess, 5-run median) | Python · `fastapi/fastapi @ 7cc661ea2f63` · Linux x86_64 | 9,207.19 ms cold `pyright` | **2.32 ms** (p95: 2.90 ms) | **3,971.4x faster** |
+| `zod` diagnostics (CLI subprocess, 5-run median) | TypeScript · `colinhacks/zod @ 43ef1883df72` · Linux x86_64 | 11,665.75 ms cold `tsc --noEmit` | **84.07 ms** (p95: 90.19 ms) | **138.8x faster** |
+| `ripgrep` outline (`searcher/mod.rs`) vs. full file read | Rust · Windows x64 | 43,685 B (~10,922 tok) | **3,754 B (~939 tok)** in 27.5 ms | **91.4% fewer tokens** |
+| `self` outline (`src/cli.rs`) vs. full file read | Rust · Windows x64 | 15,420 B (~3,855 tok) | **2,233 B (~559 tok)** in 26.7 ms | **85.5% fewer tokens** |
+| `fastapi` outline (`fastapi/applications.py`) vs. full file read | Python · Linux x86_64 | 199,134 B (~49,770 tok) | **15,113 B (~3,779 tok)** in 8.11 ms | **92.4% fewer tokens** |
+| `zod` outline (`packages/zod/src/v4/classic/schemas.ts`) vs. full file read | TypeScript · Linux x86_64 | 103,521 B (~25,880 tok) | **33,475 B (~8,369 tok)** in 21.63 ms | **67.7% fewer tokens** |
+| `ripgrep` impact (`Searcher`) vs. `git grep` | Rust · Windows x64 | 9,062 B (~2,266 tok) | **5,770 B (~1,443 tok)** in 46.4 ms | **36.3% fewer tokens** |
+| `self` impact (`FastLspError`) vs. `git grep` | Rust · Windows x64 | 11,334 B (~2,834 tok) | **2,874 B (~719 tok)** in 38.0 ms | **74.6% fewer tokens** |
+| `fastapi` impact (`APIRouter`) vs. `git grep` | Python · Linux x86_64 | 135,528 B (~29,141 tok) | **2,872 B (~718 tok)** in 64.24 ms | **97.5% fewer tokens** |
+| `zod` impact (`ZodType`) vs. `git grep` | TypeScript · Linux x86_64 | 101,942 B (~25,392 tok) | **3,763 B (~941 tok)** in 18.70 ms | **96.3% fewer tokens** |
+| MCP stdio `initialize` (5-run median) | Windows x64 / Linux x86_64 | — | **16.2 ms** / **1.27–1.30 ms** | Non-blocking startup |
+| MCP `tools/list` schema footprint | both | — | **4 tools / 1,072 bytes (~268 tok)** | Minimal context overhead |
+| Daemon RSS vs. full LSP process tree (`ripgrep`) | Rust · `rust-analyzer` · Windows x64 | 1,514.21 MB LSP tree | **8.01 MB** daemon RSS | Daemon overhead only |
+| Daemon RSS vs. full LSP process tree (`fastapi`) | Python · `pyright-langserver` · Linux x86_64 | 429.69 MB LSP tree | **13.20 MB** daemon RSS | Daemon overhead only |
+| Daemon RSS vs. full LSP process tree (`zod`) | TypeScript · `typescript-language-server` · Linux x86_64 | 985.18 MB LSP tree | **23.79 MB** daemon RSS | Daemon overhead only |
+
+Windows and Linux runs used different machines, so compare `fastlsp` against its baseline within each row rather than across platforms; full methodology and pinned SHAs are in [`bench/RESULTS.md`](bench/RESULTS.md).
 
 Reproduce locally on your own hardware in one command:
 
@@ -94,6 +108,34 @@ fastlsp install --client <client> --uninstall --with-rules
 ```
 
 Run `fastlsp install --help` to list supported `--client` targets.
+
+---
+
+## Local Savings Stats & Dashboard
+
+`fastlsp` records every `check`, `outline`, `impact`, and `context` invocation in a small local JSON ledger (`%LOCALAPPDATA%\fastlsp\stats.json` on Windows, `$XDG_DATA_HOME/fastlsp/stats.json` or `~/.local/share/fastlsp/stats.json` on Linux, `~/Library/Application Support/fastlsp/stats.json` on macOS).
+
+```bash
+# Print the local savings summary (calls, time saved, tokens saved, median / average latency, per-tool breakdown)
+fastlsp stats
+
+# Print the full ledger and computed metrics as JSON
+fastlsp stats --json
+
+# Reset the local ledger to zero
+fastlsp stats --reset
+
+# Serve the embedded local dashboard at http://127.0.0.1:4747 and open it in the default browser
+fastlsp ui
+
+# Bind a different port (0 picks an ephemeral port) without opening a browser
+fastlsp ui --port 4747 --no-open
+```
+
+- `fastlsp ui` binds strictly to `127.0.0.1` (never `0.0.0.0`) and serves a dashboard embedded in the same binary, with zero web framework dependencies.
+- The dashboard shows time saved, tokens saved, median latency, and total semantic calls, per-tool and per-language breakdowns, the last 50 calls (refreshing every 2 seconds), and live daemon and language-server RSS per warm workspace.
+- **Copy Shareable Card** copies a short plain-text summary of your local stats to the clipboard.
+- Zero telemetry: the ledger never leaves your machine and the dashboard makes no outbound network requests.
 
 ---
 
