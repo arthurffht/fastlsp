@@ -1,0 +1,519 @@
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::time::timeout;
+
+use crate::daemon::registry::{detect_installed_servers, ServerDetection};
+use crate::daemon::server::query_daemon_status_if_running;
+use crate::error::Result;
+use crate::ipc::{ipc_endpoint_display, process_rss_bytes};
+use crate::stats::{load_default_ledger, reset_default_ledger, StatsLedger};
+
+/// Default loopback TCP port for `fastlsp ui`.
+pub const DEFAULT_UI_PORT: u16 = 4747;
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const MAX_HTTP_REQUEST_BYTES: usize = 16 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_DETECT_CACHE_TTL: Duration = Duration::from_secs(15);
+
+/// Active workspace snapshot enriched with human-friendly megabyte RSS for the UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct UiWorkspaceStatus {
+    pub manifest_root: String,
+    pub language: String,
+    pub preset: String,
+    pub readiness: String,
+    pub pid: Option<u32>,
+    pub rss_bytes: Option<u64>,
+    pub rss_mb: Option<f64>,
+}
+
+/// Live daemon and installed LSP status payload returned by `GET /api/status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UiStatusResponse {
+    pub binary_version: &'static str,
+    pub protocol_version: u32,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub uptime_secs: Option<u64>,
+    pub daemon_rss_bytes: Option<u64>,
+    pub daemon_rss_mb: Option<f64>,
+    pub ipc_endpoint: String,
+    pub active_workspaces: Vec<UiWorkspaceStatus>,
+    pub detected_servers: Vec<ServerDetection>,
+}
+
+struct UiContext {
+    cwd: PathBuf,
+    servers_cache: AsyncMutex<Option<(Instant, Vec<ServerDetection>)>>,
+}
+
+impl UiContext {
+    fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            servers_cache: AsyncMutex::new(None),
+        }
+    }
+
+    async fn detected_servers(&self) -> Vec<ServerDetection> {
+        {
+            let guard = self.servers_cache.lock().await;
+            if let Some((ts, cached)) = guard.as_ref() {
+                if ts.elapsed() < SERVER_DETECT_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let cwd = self.cwd.clone();
+        let fresh = tokio::task::spawn_blocking(move || detect_installed_servers(Some(&cwd)))
+            .await
+            .unwrap_or_default();
+
+        let mut guard = self.servers_cache.lock().await;
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+}
+
+/// Bound local HTTP/1.1 dashboard server strictly restricted to `127.0.0.1`.
+pub struct UiServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    cwd: PathBuf,
+}
+
+impl UiServer {
+    /// Binds strictly to `127.0.0.1:<port>` (never `0.0.0.0`).
+    /// Passing `port = 0` lets the OS assign an ephemeral loopback port.
+    pub async fn bind(port: u16) -> Result<Self> {
+        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Ok(Self {
+            listener,
+            local_addr,
+            cwd,
+        })
+    }
+
+    /// Returns the actual bound loopback socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the canonical `http://127.0.0.1:<port>` URL.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.local_addr.port())
+    }
+
+    /// Serves incoming HTTP/1.1 requests until `shutdown` transitions to `true`.
+    pub async fn serve_until(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let ctx = Arc::new(UiContext::new(self.cwd));
+
+        loop {
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    match accepted {
+                        Ok((stream, _peer)) => {
+                            let conn_ctx = Arc::clone(&ctx);
+                            tokio::spawn(async move {
+                                let _ = handle_http_connection(stream, conn_ctx).await;
+                            });
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs `fastlsp ui [--port <port>] [--no-open]` until interrupted (`Ctrl+C`).
+pub async fn run_ui_server(port: u16, no_open: bool) -> Result<()> {
+    let server = UiServer::bind(port).await?;
+    let url = server.url();
+    println!("fastlsp ui listening on {url}");
+    let _ = std::io::stdout().flush();
+
+    if !no_open {
+        open_browser_best_effort(&url);
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = shutdown_tx.send(true);
+        }
+    });
+
+    server.serve_until(shutdown_rx).await
+}
+
+fn open_browser_best_effort(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> std::io::Result<()> {
+    let raw_request = match read_http_head(&mut stream).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(_) => return Ok(()),
+    };
+
+    let Some((method, path)) = parse_request_line(&raw_request) else {
+        write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            br#"{"error":"bad request"}"#,
+            false,
+        )
+        .await?;
+        return Ok(());
+    };
+
+    match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                DASHBOARD_HTML.as_bytes(),
+                false,
+            )
+            .await?;
+        }
+        ("HEAD", "/") | ("HEAD", "/index.html") => {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                DASHBOARD_HTML.as_bytes(),
+                true,
+            )
+            .await?;
+        }
+        ("GET", "/api/stats") => {
+            let snapshot = load_default_ledger()
+                .unwrap_or_else(|_| StatsLedger::new(0))
+                .into_snapshot();
+            let body = serde_json::to_vec(&snapshot).unwrap_or_else(|_| b"{}".to_vec());
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                false,
+            )
+            .await?;
+        }
+        ("GET", "/api/status") => {
+            let status = build_status_response(&ctx).await;
+            let body = serde_json::to_vec(&status).unwrap_or_else(|_| b"{}".to_vec());
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+                false,
+            )
+            .await?;
+        }
+        ("POST", "/api/reset") => match reset_default_ledger() {
+            Ok(cleared) => {
+                let body =
+                    serde_json::to_vec(&cleared.into_snapshot()).unwrap_or_else(|_| b"{}".to_vec());
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &body,
+                    false,
+                )
+                .await?;
+            }
+            Err(err) => {
+                let payload = json!({ "error": err.to_string() }).to_string();
+                write_http_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    payload.as_bytes(),
+                    false,
+                )
+                .await?;
+            }
+        },
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json; charset=utf-8",
+                br#"{"error":"not found"}"#,
+                false,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn build_status_response(ctx: &UiContext) -> UiStatusResponse {
+    let daemon = query_daemon_status_if_running().await;
+    let detected_servers = ctx.detected_servers().await;
+
+    match daemon {
+        Some(st) => {
+            let pid = st.get("pid").and_then(Value::as_u64).map(|v| v as u32);
+            let uptime_secs = st.get("uptime_secs").and_then(Value::as_u64);
+            let daemon_rss_bytes = st
+                .get("rss_bytes")
+                .and_then(Value::as_u64)
+                .or_else(|| pid.and_then(process_rss_bytes));
+            let daemon_rss_mb = daemon_rss_bytes.map(bytes_to_mb_rounded);
+            let ipc_endpoint = st
+                .get("ipc_endpoint")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(ipc_endpoint_display);
+
+            let active_workspaces = st
+                .get("active_workspaces")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|w| {
+                            let ws_rss = w.get("rss_bytes").and_then(Value::as_u64);
+                            UiWorkspaceStatus {
+                                manifest_root: w
+                                    .get("manifest_root")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                language: w
+                                    .get("language")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_string(),
+                                preset: w
+                                    .get("preset")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_string(),
+                                readiness: w
+                                    .get("readiness")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_string(),
+                                pid: w.get("pid").and_then(Value::as_u64).map(|v| v as u32),
+                                rss_bytes: ws_rss,
+                                rss_mb: ws_rss.map(bytes_to_mb_rounded),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            UiStatusResponse {
+                binary_version: crate::BINARY_VERSION,
+                protocol_version: crate::PROTOCOL_VERSION,
+                running: true,
+                pid,
+                uptime_secs,
+                daemon_rss_bytes,
+                daemon_rss_mb,
+                ipc_endpoint,
+                active_workspaces,
+                detected_servers,
+            }
+        }
+        None => UiStatusResponse {
+            binary_version: crate::BINARY_VERSION,
+            protocol_version: crate::PROTOCOL_VERSION,
+            running: false,
+            pid: None,
+            uptime_secs: None,
+            daemon_rss_bytes: None,
+            daemon_rss_mb: None,
+            ipc_endpoint: ipc_endpoint_display(),
+            active_workspaces: Vec::new(),
+            detected_servers,
+        },
+    }
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+
+    loop {
+        let read_res = timeout(READ_TIMEOUT, stream.read(&mut chunk)).await;
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_HTTP_REQUEST_BYTES {
+            break;
+        }
+    }
+
+    Ok(Some(buf))
+}
+
+fn parse_request_line(raw: &[u8]) -> Option<(&str, &str)> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let first_line = text.lines().next()?.trim();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let _version = parts.next()?;
+    let path = target.split('?').next().unwrap_or(target);
+    Some((method, path))
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> std::io::Result<()> {
+    let headers = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\
+         \r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes()).await?;
+    if !head_only && !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+fn bytes_to_mb_rounded(bytes: u64) -> f64 {
+    ((bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_http_request_lines_with_and_without_query_string() {
+        assert_eq!(
+            parse_request_line(b"GET /api/stats?t=123 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            Some(("GET", "/api/stats"))
+        );
+        assert_eq!(
+            parse_request_line(b"POST /api/reset HTTP/1.1\r\n\r\n"),
+            Some(("POST", "/api/reset"))
+        );
+        assert_eq!(parse_request_line(b"INVALID"), None);
+    }
+
+    #[tokio::test]
+    async fn ui_server_binds_strictly_to_loopback_and_serves_routes() {
+        let server = UiServer::bind(0).await.unwrap();
+        let addr = server.local_addr();
+        assert_eq!(addr.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            server.serve_until(rx).await.unwrap();
+        });
+
+        let root_resp = raw_http_request(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(root_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(root_resp.contains("text/html; charset=utf-8"));
+        assert!(root_resp.contains("fastlsp"));
+
+        let stats_resp =
+            raw_http_request(addr, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(stats_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let stats_body = stats_resp.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: Value = serde_json::from_str(stats_body).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert!(parsed.get("median_latency_ms").is_some());
+
+        let missing = raw_http_request(
+            addr,
+            "GET /does-not-exist HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    async fn raw_http_request(addr: SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+}

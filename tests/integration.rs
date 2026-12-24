@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -272,10 +273,12 @@ fn mcp_stderr_unconsumed_pipe_never_deadlocks() {
 fn hook_clean_file_emits_zero_bytes_and_exits_zero() {
     let _daemon_guard = DaemonTestGuard::acquire();
     let tmp = TempDir::new().expect("create temp dir");
+    let stats_path = tmp.path().join("stats.json");
     let clean_rs = tmp.path().join("clean.rs");
     fs::write(&clean_rs, "pub fn answer() -> u32 {\n    42\n}\n").expect("write clean file");
 
     let output = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
         .args(["hook", "--file"])
         .arg(&clean_rs)
         .output()
@@ -527,8 +530,12 @@ fn live_rust_analyzer_end_to_end_when_available() {
         .any(|s| s["preset_id"] == "rust-analyzer" && s["installed"] == true);
     assert!(ra_installed, "expected rust-analyzer to be detected");
 
+    let stats_tmp = TempDir::new().expect("create temp stats dir");
+    let stats_path = stats_tmp.path().join("stats.json");
+
     // 2. `fastlsp outline src/lib.rs`
     let outline = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
         .args(["outline", "src/lib.rs"])
         .current_dir(manifest_dir)
         .output()
@@ -546,6 +553,7 @@ fn live_rust_analyzer_end_to_end_when_available() {
 
     // 3. `fastlsp check src/lib.rs`
     let check = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
         .args(["check", "src/lib.rs"])
         .current_dir(manifest_dir)
         .output()
@@ -558,6 +566,7 @@ fn live_rust_analyzer_end_to_end_when_available() {
 
     // 4. `fastlsp hook --file src/lib.rs` on a clean tracked file must emit 0 bytes.
     let hook = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
         .args(["hook", "--file", "src/lib.rs"])
         .current_dir(manifest_dir)
         .output()
@@ -569,4 +578,231 @@ fn live_rust_analyzer_end_to_end_when_available() {
         String::from_utf8_lossy(&hook.stdout)
     );
     assert!(hook.stderr.is_empty());
+
+    // 5. Verify isolated stats ledger recorded outline + check + hook without double-counting.
+    let stats_out = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .args(["stats", "--json"])
+        .output()
+        .expect("run fastlsp stats --json");
+    assert!(stats_out.status.success());
+    let stats_json: Value =
+        serde_json::from_slice(&stats_out.stdout).expect("valid fastlsp stats --json");
+    assert_eq!(stats_json["total_calls"], 3);
+    assert_eq!(stats_json["by_tool"]["outline"]["calls"], 1);
+    assert_eq!(stats_json["by_tool"]["check"]["calls"], 1);
+    assert_eq!(stats_json["by_tool"]["hook"]["calls"], 1);
+    assert_eq!(stats_json["by_language"]["rust"]["calls"], 3);
+}
+
+struct ChildKillGuard(Child);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn send_http_1_1(port: u16, request: &str) -> (String, String) {
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).expect("connect to local fastlsp ui server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write HTTP request");
+    stream.flush().expect("flush HTTP request");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read HTTP response");
+    let text = String::from_utf8(raw).expect("valid UTF-8 HTTP response");
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .expect("HTTP response should contain header/body delimiter");
+    (head.to_string(), body.to_string())
+}
+
+#[test]
+fn stats_cli_json_table_and_reset_with_isolated_path() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let stats_path = tmp.path().join("stats.json");
+
+    // 1. Fresh empty ledger reports zeroed totals and computed latency metrics.
+    let empty_out = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .args(["stats", "--json"])
+        .output()
+        .expect("run fastlsp stats --json");
+    assert!(
+        empty_out.status.success(),
+        "stats --json failed: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+    let empty_json: Value = serde_json::from_slice(&empty_out.stdout).expect("valid stats JSON");
+    assert_eq!(empty_json["version"], 1);
+    assert_eq!(empty_json["total_calls"], 0);
+    assert_eq!(empty_json["avg_latency_ms"], 0.0);
+    assert_eq!(empty_json["median_latency_ms"], 0.0);
+
+    // 2. Append two real CallRecords into the isolated ledger and verify CLI summary + JSON.
+    let rec1 = fastlsp::stats::CallRecord {
+        timestamp_unix_ms: 1_700_000_001_000,
+        tool: "outline".to_string(),
+        workspace: "/repo/demo".to_string(),
+        language: "rust".to_string(),
+        duration_ms: 12,
+        baseline_ms: 150,
+        output_bytes: 240,
+        baseline_bytes: 4_240,
+        tokens_saved: 1_000,
+    };
+    let rec2 = fastlsp::stats::CallRecord {
+        timestamp_unix_ms: 1_700_000_002_000,
+        tool: "check".to_string(),
+        workspace: "/repo/demo".to_string(),
+        language: "rust".to_string(),
+        duration_ms: 28,
+        baseline_ms: 4_000,
+        output_bytes: 16,
+        baseline_bytes: 1_024,
+        tokens_saved: 252,
+    };
+    fastlsp::stats::append_record_to(&stats_path, rec1).expect("append rec1");
+    fastlsp::stats::append_record_to(&stats_path, rec2).expect("append rec2");
+
+    let pop_json_out = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .args(["stats", "--json"])
+        .output()
+        .expect("run fastlsp stats --json");
+    assert!(pop_json_out.status.success());
+    let pop_json: Value = serde_json::from_slice(&pop_json_out.stdout).expect("valid JSON");
+    assert_eq!(pop_json["total_calls"], 2);
+    assert_eq!(pop_json["total_tokens_saved"], 1_252);
+    assert_eq!(pop_json["avg_latency_ms"], 20.0);
+    assert_eq!(pop_json["median_latency_ms"], 20.0);
+    assert_eq!(pop_json["by_tool"]["outline"]["calls"], 1);
+    assert_eq!(pop_json["by_tool"]["check"]["calls"], 1);
+    assert_eq!(pop_json["by_language"]["rust"]["calls"], 2);
+
+    let table_out = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .arg("stats")
+        .output()
+        .expect("run fastlsp stats");
+    assert!(table_out.status.success());
+    let table_text = String::from_utf8_lossy(&table_out.stdout);
+    assert!(table_text.contains("Total Semantic Calls"));
+    assert!(table_text.contains("By Tool:"));
+    assert!(table_text.contains("By Language:"));
+
+    // 3. `fastlsp stats --reset` clears the ledger cleanly.
+    let reset_out = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .args(["stats", "--reset"])
+        .output()
+        .expect("run fastlsp stats --reset");
+    assert!(reset_out.status.success());
+
+    let after_reset = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .args(["stats", "--json"])
+        .output()
+        .expect("run fastlsp stats --json after reset");
+    assert!(after_reset.status.success());
+    let reset_json: Value = serde_json::from_slice(&after_reset.stdout).expect("valid JSON");
+    assert_eq!(reset_json["total_calls"], 0);
+    assert!(reset_json["recent_calls"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let stats_path = tmp.path().join("stats.json");
+    fastlsp::stats::append_record_to(
+        &stats_path,
+        fastlsp::stats::CallRecord {
+            timestamp_unix_ms: 1_700_000_010_000,
+            tool: "impact".to_string(),
+            workspace: "/repo/demo".to_string(),
+            language: "typescript".to_string(),
+            duration_ms: 18,
+            baseline_ms: 1_200,
+            output_bytes: 320,
+            baseline_bytes: 2_048,
+            tokens_saved: 432,
+        },
+    )
+    .expect("seed stats");
+
+    let mut child = Command::new(fastlsp_bin())
+        .env("FASTLSP_STATS_PATH", &stats_path)
+        .args(["ui", "--port", "0", "--no-open"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fastlsp ui");
+
+    let stdout = child.stdout.take().expect("capture ui stdout");
+    let _guard = ChildKillGuard(child);
+    let mut reader = BufReader::new(stdout);
+
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ui banner line");
+    assert!(n > 0, "fastlsp ui exited without printing listening URL");
+    let trimmed = line.trim();
+    let url = trimmed
+        .strip_prefix("fastlsp ui listening on ")
+        .unwrap_or_else(|| panic!("unexpected banner line: {trimmed}"));
+    let port_str = url
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("UI must bind strictly to 127.0.0.1, got: {url}"));
+    let port: u16 = port_str.parse().expect("valid ephemeral TCP port");
+    assert!(port > 0);
+
+    // 1. GET / returns 200 OK with embedded HTML dashboard.
+    let (root_head, root_body) = send_http_1_1(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(root_head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(root_head.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(root_head.contains("Cache-Control: no-store"));
+    assert!(root_body.contains("<!DOCTYPE html>"));
+    assert!(root_body.contains("Copy Shareable Card"));
+
+    // 2. GET /api/stats returns seeded StatsLedger JSON + computed metrics.
+    let (stats_head, stats_body) =
+        send_http_1_1(port, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(stats_head.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(stats_head.contains("Content-Type: application/json; charset=utf-8"));
+    let stats_json: Value = serde_json::from_str(&stats_body).expect("valid /api/stats JSON");
+    assert_eq!(stats_json["total_calls"], 1);
+    assert_eq!(stats_json["total_tokens_saved"], 432);
+    assert_eq!(stats_json["median_latency_ms"], 18.0);
+    assert_eq!(stats_json["avg_latency_ms"], 18.0);
+    assert!(stats_json["token_reduction_pct"].as_f64().unwrap() > 0.0);
+
+    // 3. GET /api/status returns valid live daemon + detected servers JSON.
+    let (status_head, status_body) =
+        send_http_1_1(port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(status_head.starts_with("HTTP/1.1 200 OK\r\n"));
+    let status_json: Value = serde_json::from_str(&status_body).expect("valid /api/status JSON");
+    assert_eq!(status_json["binary_version"], fastlsp::BINARY_VERSION);
+    assert!(status_json["running"].is_boolean());
+    assert!(status_json["active_workspaces"].is_array());
+    assert!(status_json["detected_servers"].is_array());
+
+    // 4. POST /api/reset resets the ledger cleanly.
+    let (reset_head, reset_body) = send_http_1_1(
+        port,
+        "POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(reset_head.starts_with("HTTP/1.1 200 OK\r\n"));
+    let reset_json: Value = serde_json::from_str(&reset_body).expect("valid /api/reset JSON");
+    assert_eq!(reset_json["total_calls"], 0);
+
+    // 5. GET /nope returns 404 Not Found.
+    let (missing_head, _) = send_http_1_1(port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(missing_head.starts_with("HTTP/1.1 404 Not Found\r\n"));
 }

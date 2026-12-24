@@ -1,12 +1,14 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
 use crate::lsp::uri::path_to_uri;
+use crate::stats::record_tool_invocation;
 use crate::tools::check::execute_check;
 use crate::tools::{format_path_display, ToolBackend};
 
@@ -34,6 +36,7 @@ pub async fn execute_hook(file: &Path) -> Result<()> {
     }
 
     let backend = ToolBackend::cli();
+    let started = Instant::now();
     let summary = match execute_check(&backend, Some(file)).await {
         Ok(s) => s,
         Err(err) => {
@@ -44,14 +47,18 @@ pub async fn execute_hook(file: &Path) -> Result<()> {
             return Ok(());
         }
     };
+    let elapsed = started.elapsed();
 
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     let target_uri = path_to_uri(&canonical).ok();
     let cwd = std::env::current_dir().ok();
 
-    if let Some(block) =
-        format_hook_error_block(&summary, target_uri.as_deref(), &canonical, cwd.as_deref())
-    {
+    let block =
+        format_hook_error_block(&summary, target_uri.as_deref(), &canonical, cwd.as_deref());
+    let output_bytes = block.as_ref().map_or(0, |b| b.len() as u64);
+    record_tool_invocation("hook", Some(&canonical), elapsed, output_bytes);
+
+    if let Some(block) = block {
         let mut stdout = io::stdout().lock();
         stdout.write_all(block.as_bytes())?;
         stdout.flush()?;

@@ -1,11 +1,13 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::error::Result;
-use crate::tools::check::{execute_check, format_check_text};
+use crate::stats::record_tool_invocation;
+use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::impact::{execute_impact, format_impact_text};
 use crate::tools::outline::{execute_outline, format_outline_text};
@@ -260,6 +262,8 @@ async fn handle_tool_call(
         .unwrap_or_default();
 
     let cwd = std::env::current_dir().ok();
+    let started = Instant::now();
+    let target_file: Option<PathBuf>;
 
     let result: Result<String> = match name {
         "check" => {
@@ -268,6 +272,7 @@ async fn handle_tool_call(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
+            target_file = resolve_check_target(path.as_deref()).ok().map(|t| t.file);
             execute_check(backend, path.as_deref())
                 .await
                 .map(|summary| format_check_text(&summary, cwd.as_deref()))
@@ -283,7 +288,9 @@ async fn handle_tool_call(
                 .get("line_hint")
                 .and_then(Value::as_u64)
                 .map(|v| v as u32);
-            execute_impact(backend, &PathBuf::from(file), symbol, line_hint)
+            let file_path = PathBuf::from(file);
+            target_file = Some(file_path.clone());
+            execute_impact(backend, &file_path, symbol, line_hint)
                 .await
                 .map(|summary| format_impact_text(&summary))
         }
@@ -298,7 +305,9 @@ async fn handle_tool_call(
                 .get("line_hint")
                 .and_then(Value::as_u64)
                 .map(|v| v as u32);
-            execute_context(backend, &PathBuf::from(file), symbol, line_hint)
+            let file_path = PathBuf::from(file);
+            target_file = Some(file_path.clone());
+            execute_context(backend, &file_path, symbol, line_hint)
                 .await
                 .map(|summary| format_context_text(&summary))
         }
@@ -306,7 +315,9 @@ async fn handle_tool_call(
             let Some(file) = args.get("file").and_then(Value::as_str) else {
                 return jsonrpc_error(req_id, -32602, "Missing required argument 'file'");
             };
-            execute_outline(backend, &PathBuf::from(file))
+            let file_path = PathBuf::from(file);
+            target_file = Some(file_path.clone());
+            execute_outline(backend, &file_path)
                 .await
                 .map(|summary| format_outline_text(&summary))
         }
@@ -316,16 +327,20 @@ async fn handle_tool_call(
     };
 
     match result {
-        Ok(text) => jsonrpc_ok(
-            req_id,
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": text
-                }],
-                "isError": false
-            }),
-        ),
+        Ok(text) => {
+            let elapsed = started.elapsed();
+            record_tool_invocation(name, target_file.as_deref(), elapsed, text.len() as u64);
+            jsonrpc_ok(
+                req_id,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": text
+                    }],
+                    "isError": false
+                }),
+            )
+        }
         Err(err) => {
             logger.warn("mcp:tool", &format!("tool '{name}' failed: {err}"));
             jsonrpc_ok(

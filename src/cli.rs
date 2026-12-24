@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -19,12 +20,16 @@ use crate::install::{
 };
 use crate::ipc::ipc_endpoint_display;
 use crate::mcp::stdio::run_mcp_stdio;
-use crate::tools::check::{execute_check, format_check_text};
+use crate::stats::{
+    format_stats_table, load_default_ledger, record_tool_invocation, reset_default_ledger,
+};
+use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::hook::execute_hook;
 use crate::tools::impact::{execute_impact, format_impact_text};
 use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::ToolBackend;
+use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
 
 /// Persistent, sub-50ms polyglot LSP daemon and MCP server.
 #[derive(Debug, Parser)]
@@ -65,6 +70,12 @@ pub enum Commands {
 
     /// Configure Tier-1 MCP clients with lossless edits, backups, and optional rules.
     Install(InstallArgs),
+
+    /// View or reset local zero-telemetry time and token savings statistics.
+    Stats(StatsArgs),
+
+    /// Serve the embedded 127.0.0.1 local web dashboard.
+    Ui(UiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -144,6 +155,28 @@ pub struct BenchArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct StatsArgs {
+    /// Output full stats ledger and computed latency metrics as JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Reset the local savings ledger to zero.
+    #[arg(long)]
+    pub reset: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Local TCP port to bind strictly on 127.0.0.1 (use 0 for an ephemeral port).
+    #[arg(long, default_value_t = DEFAULT_UI_PORT)]
+    pub port: u16,
+
+    /// Do not open the dashboard URL in the default browser.
+    #[arg(long)]
+    pub no_open: bool,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ClientArg {
     Codex,
@@ -216,6 +249,8 @@ pub async fn run() -> Result<()> {
         Commands::Hook(args) => execute_hook(&args.file).await,
         Commands::Bench(args) => handle_bench(args).await,
         Commands::Install(args) => handle_install(args),
+        Commands::Stats(args) => handle_stats(args),
+        Commands::Ui(args) => run_ui_server(args.port, args.no_open).await,
     }
 }
 
@@ -362,46 +397,93 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
 
 async fn handle_check(args: CheckArgs) -> Result<()> {
     let backend = ToolBackend::cli();
+    let target_file = resolve_check_target(args.path.as_deref())
+        .ok()
+        .map(|t| t.file);
+    let started = Instant::now();
     let summary = execute_check(&backend, args.path.as_deref()).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-        return Ok(());
-    }
-    let cwd = std::env::current_dir().ok();
-    println!("{}", format_check_text(&summary, cwd.as_deref()));
+    let elapsed = started.elapsed();
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        let cwd = std::env::current_dir().ok();
+        format_check_text(&summary, cwd.as_deref())
+    };
+    record_tool_invocation(
+        "check",
+        target_file.as_deref(),
+        elapsed,
+        output.len() as u64,
+    );
+    println!("{output}");
     Ok(())
 }
 
 async fn handle_impact(args: SymbolQueryArgs) -> Result<()> {
     let backend = ToolBackend::cli();
+    let started = Instant::now();
     let summary = execute_impact(&backend, &args.file, &args.symbol, args.line).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-        return Ok(());
-    }
-    println!("{}", format_impact_text(&summary));
+    let elapsed = started.elapsed();
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_impact_text(&summary)
+    };
+    record_tool_invocation("impact", Some(&args.file), elapsed, output.len() as u64);
+    println!("{output}");
     Ok(())
 }
 
 async fn handle_context(args: SymbolQueryArgs) -> Result<()> {
     let backend = ToolBackend::cli();
+    let started = Instant::now();
     let summary = execute_context(&backend, &args.file, &args.symbol, args.line).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-        return Ok(());
-    }
-    println!("{}", format_context_text(&summary));
+    let elapsed = started.elapsed();
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_context_text(&summary)
+    };
+    record_tool_invocation("context", Some(&args.file), elapsed, output.len() as u64);
+    println!("{output}");
     Ok(())
 }
 
 async fn handle_outline(args: OutlineArgs) -> Result<()> {
     let backend = ToolBackend::cli();
+    let started = Instant::now();
     let summary = execute_outline(&backend, &args.file).await?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+    let elapsed = started.elapsed();
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_outline_text(&summary)
+    };
+    record_tool_invocation("outline", Some(&args.file), elapsed, output.len() as u64);
+    println!("{output}");
+    Ok(())
+}
+
+fn handle_stats(args: StatsArgs) -> Result<()> {
+    if args.reset {
+        let cleared = reset_default_ledger()?;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cleared.into_snapshot())?
+            );
+        } else {
+            println!("fastlsp stats ledger reset.");
+        }
         return Ok(());
     }
-    println!("{}", format_outline_text(&summary));
+
+    let snapshot = load_default_ledger()?.into_snapshot();
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        return Ok(());
+    }
+    println!("{}", format_stats_table(&snapshot));
     Ok(())
 }
 
