@@ -89,7 +89,7 @@ fastlsp ui       # dashboard at http://127.0.0.1:4747
 fastlsp stats    # the same totals in the terminal
 ```
 
-On Windows, running `fastlsp` with no arguments opens the dashboard. Both commands are newer than the v0.1.0 release, so for now install with the Cargo command above to get them.
+On Windows, running `fastlsp` with no arguments opens the dashboard.
 
 - **No telemetry.** Calls are recorded in a JSON file on your machine, and the dashboard only listens on `127.0.0.1`.
 - **Usage by agent and workspace.** See which client made each call, in which project, and how long it took.

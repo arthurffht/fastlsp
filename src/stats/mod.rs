@@ -446,7 +446,7 @@ pub(crate) fn record_baseline(
     save_ledger_atomic(path, &ledger)
 }
 
-// Only `check` and `hook` replace a cold CLI checker run measured by `fastlsp bench`.
+// Only `check` and `hook` replace a CLI check run measured by `fastlsp bench`.
 fn is_check_comparable_tool(tool: &str) -> bool {
     matches!(tool, "check" | "hook")
 }

@@ -78,7 +78,7 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
     let mut warm_fastlsp_ms = None;
 
     if let Some(repo) = &detected {
-        // 1. Measure cold CLI compiler / type-checker if installed.
+        // 1. Measure CLI compiler / type-checker if installed.
         if let Some((display_cmd, exe, args)) = detect_cold_checker(repo.language, &repo.root) {
             cold_cli_available = true;
             let mut checker = Command::new(exe);
@@ -195,8 +195,8 @@ pub fn format_bench_table(report: &BenchReport) -> String {
     let cold_label = report
         .cold_cli_command
         .as_deref()
-        .map(|c| format!("Cold CLI ({c})"))
-        .unwrap_or_else(|| "Cold CLI".to_string());
+        .map(|c| format!("CLI check ({c})"))
+        .unwrap_or_else(|| "CLI check".to_string());
     let cold_val = match (report.cold_cli_available, report.cold_cli_ms) {
         (true, Some(ms)) => format!("{ms:.1} ms"),
         (true, None) => "N/A (failed)".to_string(),
@@ -443,10 +443,11 @@ fn measure_checker(
     path: &Path,
 ) -> Result<Option<f64>> {
     // Each sample starts a fresh CLI process. Keep the workspace's compiler cache intact.
+    // Checkers often exit non-zero on real diagnostics; any spawned and completed run is valid.
     let mut samples = [0.0; 3];
     for ms in &mut samples {
         let start = Instant::now();
-        if !checker.status().is_ok_and(|s| s.success()) {
+        if checker.status().is_err() {
             return Ok(None);
         }
         *ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -478,6 +479,51 @@ fn bench_persists_cli_median() {
     ledger.record(call);
     assert_eq!(ledger.recent_calls[1].saved_ms, Some(0));
     assert_eq!(ledger.total_saved_ms, ms.round() as u64);
+}
+
+#[test]
+fn bench_records_baseline_on_nonzero_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger");
+    let mut cmd = Command::new("cargo");
+    cmd.arg("--nonexistent-fastlsp-flag")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = cmd.status().unwrap();
+    assert!(!status.success(), "expected non-zero exit status");
+
+    let ms = measure_checker(&mut cmd, dir.path(), "cargo check --quiet", &path)
+        .unwrap()
+        .expect("non-zero exit should still return measured elapsed ms");
+    assert!(ms >= 0.0);
+
+    let ledger = crate::stats::load_ledger_from(&path).unwrap();
+    assert!(ledger.has_measured_baseline);
+    let (_, baseline) = ledger
+        .workspace_baselines
+        .first_key_value()
+        .expect("non-zero exit should record workspace baseline");
+    assert_eq!(baseline.baseline_ms, ms.round() as u64);
+    assert_eq!(baseline.command, "cargo check --quiet");
+}
+
+#[test]
+fn bench_skips_baseline_on_spawn_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger");
+    let mut cmd = Command::new("fastlsp-definitely-nonexistent-checker-binary-9f8e7d6c");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let ms = measure_checker(&mut cmd, dir.path(), "missing-checker", &path).unwrap();
+    assert!(ms.is_none(), "spawn failure must return None");
+    assert!(!path.exists(), "spawn failure must not write stats file");
+
+    let ledger = crate::stats::load_ledger_from(&path).unwrap();
+    assert!(!ledger.has_measured_baseline);
+    assert!(ledger.workspace_baselines.is_empty());
 }
 
 fn median_f64(values: &mut [f64]) -> Option<f64> {
@@ -528,6 +574,8 @@ mod tests {
         };
 
         let table = format_bench_table(&report);
+        assert!(table.contains("CLI check (pyright)"));
+        assert!(!table.contains("Cold CLI"));
         assert!(table.contains("N/A (not installed)"));
         assert!(table.contains("4 tools / 1050 chars (~263 tokens)"));
     }

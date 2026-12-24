@@ -65,7 +65,7 @@ pub enum Commands {
     /// Diagnose installed language servers, IPC channel, and environment health.
     Doctor(DoctorArgs),
 
-    /// Run local cold CLI vs. warm fastlsp latency and footprint benchmarks.
+    /// Run local CLI check vs. warm fastlsp latency and footprint benchmarks.
     Bench(BenchArgs),
 
     /// Configure Tier-1 MCP clients with lossless edits, backups, and optional rules.

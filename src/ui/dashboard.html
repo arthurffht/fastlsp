@@ -51,6 +51,7 @@ th:first-child, td:first-child { padding-left: 14px; }
 th:last-child, td:last-child { padding-right: 14px; }
 .r { text-align: right; }
 td.n { font-size: 12px; }
+td.saved { color: var(--accent); }
 td.name { max-width: 0; width: 46%; overflow: hidden; text-overflow: ellipsis; }
 td.bar { width: 24%; }
 td.bar i { display: block; height: 5px; min-width: 2px; background: var(--bar); border-radius: 1px; }
@@ -160,7 +161,7 @@ dialog div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16p
   function th(label, right, title) {
     return "<th" + (right ? ' class="r"' : "") + (title ? ' title="' + esc(title) + '"' : "") + ">" + label + "</th>";
   }
-  function num(text, title) { return '<td class="n r"' + (title ? ' title="' + esc(title) + '"' : "") + ">" + text + "</td>"; }
+  function num(text, title, cls) { return '<td class="n r' + (cls ? " " + cls : "") + '"' + (title ? ' title="' + esc(title) + '"' : "") + ">" + text + "</td>"; }
   function bar(value, max, color) {
     return '<td class="bar"><i style="width:' + (value / max * 100).toFixed(1) + "%" + (color ? ";background:" + color : "") + '"></i></td>';
   }
@@ -223,11 +224,12 @@ dialog div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16p
       return draw("recent", empty("Nothing recorded yet. Calls from any connected agent or the CLI appear here as they finish.<br>Try <code>fastlsp outline src/main.rs</code> in a project."));
     }
     draw("recent", table(th("Time") + th("Agent") + th("Workspace") + th("Tool") + th("Language") + th("Duration", 1) +
-      th("Token delta", 1, "Output compared with the raw file, at 4 bytes per token"), calls.map(function (c) {
-      var delta = c.raw_bytes == null ? null : Math.round((c.output_bytes - c.raw_bytes) / 4);
+      th("Tokens saved", 1, "Raw file size minus output size, at 4 bytes per token"), calls.map(function (c) {
+      var saved = c.tokens_saved > 0 ? c.tokens_saved : 0;
+      var tip = c.raw_bytes == null ? "" : bytes(c.raw_bytes) + " raw, " + bytes(c.output_bytes) + " returned";
       return '<tr><td class="n muted">' + clock(c.timestamp_unix_ms) + "</td><td>" + chip(c.client) + '</td><td title="' + esc(c.workspace) + '">' + esc(base(c.workspace)) +
         "</td><td><code>" + esc(c.tool) + "</code></td><td>" + esc(c.language === "unknown" ? DASH : c.language) + "</td>" + num(ms(c.duration_ms)) +
-        (delta == null ? num(DASH) : num((delta > 0 ? "+" : delta < 0 ? "−" : "") + int(Math.abs(delta)), bytes(c.raw_bytes) + " raw, " + bytes(c.output_bytes) + " returned")) + "</tr>";
+        (saved > 0 ? num(int(saved), tip, "saved") : num(DASH, tip)) + "</tr>";
     })));
   }
 
