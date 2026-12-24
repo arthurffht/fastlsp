@@ -8,7 +8,7 @@ use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
 use crate::lsp::fuzzy::locate_symbol_1based;
 use crate::lsp::uri::uri_to_path;
-use crate::tools::{confine_to_current_workspace, format_uri_display, ToolBackend};
+use crate::tools::{confine_to_current_workspace, format_uri_display, SourceLines, ToolBackend};
 
 /// Normalized definition location returned by `context`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,15 +129,16 @@ pub fn extract_hover_text(hover_val: &Value) -> Option<String> {
 /// Extracts normalized definition locations from LSP `Location | Location[] | LocationLink[]`.
 pub fn extract_definitions(def_val: &Value, cwd: Option<&Path>) -> Vec<DefinitionLocation> {
     let mut out = Vec::new();
+    let mut source = SourceLines::default();
     match def_val {
         Value::Object(_) => {
-            if let Some(loc) = parse_definition_entry(def_val, cwd) {
+            if let Some(loc) = parse_definition_entry(def_val, cwd, &mut source) {
                 out.push(loc);
             }
         }
         Value::Array(arr) => {
             for item in arr.iter().take(5) {
-                if let Some(loc) = parse_definition_entry(item, cwd) {
+                if let Some(loc) = parse_definition_entry(item, cwd, &mut source) {
                     out.push(loc);
                 }
             }
@@ -147,7 +148,11 @@ pub fn extract_definitions(def_val: &Value, cwd: Option<&Path>) -> Vec<Definitio
     out
 }
 
-fn parse_definition_entry(val: &Value, cwd: Option<&Path>) -> Option<DefinitionLocation> {
+fn parse_definition_entry(
+    val: &Value,
+    cwd: Option<&Path>,
+    source: &mut SourceLines,
+) -> Option<DefinitionLocation> {
     let uri = val
         .get("uri")
         .or_else(|| val.get("targetUri"))
@@ -163,7 +168,7 @@ fn parse_definition_entry(val: &Value, cwd: Option<&Path>) -> Option<DefinitionL
     let path = format_uri_display(uri, cwd);
     let preview = uri_to_path(uri)
         .ok()
-        .and_then(|disk_path| read_definition_preview(&disk_path, line0, 5));
+        .and_then(|disk_path| format_definition_preview(source.lines(&disk_path), line0, 5));
 
     Some(DefinitionLocation {
         uri: uri.to_string(),
@@ -174,14 +179,13 @@ fn parse_definition_entry(val: &Value, cwd: Option<&Path>) -> Option<DefinitionL
     })
 }
 
-fn read_definition_preview(
-    path: &Path,
+fn format_definition_preview(
+    lines: &[String],
     start_line_0based: u32,
     max_lines: usize,
 ) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let slice: Vec<String> = content
-        .lines()
+    let slice: Vec<String> = lines
+        .iter()
         .enumerate()
         .skip(start_line_0based as usize)
         .take(max_lines)

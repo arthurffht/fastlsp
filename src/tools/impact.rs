@@ -9,9 +9,7 @@ use crate::error::{FastLspError, Result};
 use crate::lsp::encoding::Position;
 use crate::lsp::fuzzy::locate_symbol_1based;
 use crate::lsp::uri::uri_to_path;
-use crate::tools::{
-    confine_to_current_workspace, format_uri_display, read_line_snippet, ToolBackend,
-};
+use crate::tools::{confine_to_current_workspace, format_uri_display, SourceLines, ToolBackend};
 
 /// Hard cap on returned reference/call sites to keep output compact and deterministic.
 pub const MAX_IMPACT_REFERENCES: usize = 30;
@@ -151,13 +149,14 @@ pub fn summarize_impact(
     let limit = cap.min(MAX_IMPACT_REFERENCES);
     let truncated_count = total_count.saturating_sub(limit);
 
+    let mut source = SourceLines::default();
     let references: Vec<ImpactReference> = parsed
         .into_iter()
         .take(limit)
         .map(|(path, uri, line0, char0)| {
             let snippet = uri_to_path(&uri)
                 .ok()
-                .and_then(|disk_path| read_line_snippet(&disk_path, line0, 100));
+                .and_then(|disk_path| source.read_line_snippet(&disk_path, line0, 100));
             ImpactReference {
                 uri,
                 path,

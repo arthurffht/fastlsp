@@ -14,7 +14,7 @@ A `fastlsp.toml` inside a repository can never introduce a command.
 - `preset` accepts only the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`.
 - `command` and `binary` accept only an absolute path that you have listed in `allowlisted_binaries` in your own global configuration.
 
-Servers are started directly and not through a shell. On Windows, executables are resolved with `PATHEXT` without calling `cmd /c`. Python and TypeScript servers installed inside the project (`.venv`, `node_modules/.bin`) take priority over `PATH`, so a repository that ships those directories also chooses that binary.
+Servers are started directly and not through a shell. On Windows, only `.exe`, `.com`, `.cmd` and `.bat` files are considered. A `.cmd` launcher written by npm, pnpm or yarn is not executed: fastlsp reads the script path from it and starts Node.js directly. Any other batch file is run with the argument escaping of the Rust standard library. Python and TypeScript servers installed inside the project (`.venv`, `node_modules/.bin`) take priority over `PATH`, so a repository that ships those directories also chooses that binary.
 
 ## Local IPC
 
@@ -45,6 +45,8 @@ The [stats ledger](CONFIGURATION.md#files) records the tool, client name, worksp
 ## Resource limits
 
 - IPC and LSP messages are capped at 64 MB.
+- At most 128 documents per language server, 64 files with diagnostics outside the workspace, and 8192 pending file changes are kept.
+- A daemon connection handles at most 32 requests at a time.
 - At most three workspaces stay warm, and idle ones are shut down after 15 minutes.
 - A language server process that passes 2 GiB of memory is stopped.
 - On Windows, language servers belong to a job object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end when the daemon does. On Linux, the kernel sends them `SIGTERM` when the daemon dies (`PR_SET_PDEATHSIG`).

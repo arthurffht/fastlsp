@@ -79,6 +79,16 @@ impl Language {
         }
     }
 
+    /// Returns the language identifying the server session that handles this one.
+    ///
+    /// One TypeScript server process covers JavaScript too, so both share a session.
+    pub fn session_language(self) -> Self {
+        match self {
+            Self::JavaScript => Self::TypeScript,
+            other => other,
+        }
+    }
+
     /// Returns the primary and fallback manifest filenames for this language.
     pub fn manifests(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
@@ -105,7 +115,7 @@ pub struct GitWorktreeInfo {
 }
 
 /// Unique daemon routing key combining nearest manifest root, canonical git worktree
-/// identity, and target language.
+/// identity, and the session language (see [`Language::session_language`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkspaceKey {
     pub manifest_root: PathBuf,
@@ -142,14 +152,15 @@ pub fn resolve_workspace(file_path: &Path) -> Result<WorkspaceKey> {
     Ok(WorkspaceKey {
         manifest_root,
         canonical_worktree_id,
-        language,
+        language: language.session_language(),
     })
 }
 
 /// Walks upward from `start_dir` to find the nearest manifest for `language`.
 ///
 /// Primary manifests (e.g., `tsconfig.json`/`jsconfig.json`) take precedence over
-/// fallback manifests (e.g., `package.json`).
+/// fallback manifests (e.g., `package.json`). The search ends at the root of the enclosing
+/// git repository, so an unrelated manifest above a checkout is never picked up.
 pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<PathBuf> {
     let (primary, fallback) = language.manifests();
     let mut fallback_hit: Option<PathBuf> = None;
@@ -160,6 +171,10 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
         }
         if fallback_hit.is_none() && fallback.iter().any(|name| ancestor.join(name).is_file()) {
             fallback_hit = Some(ancestor.to_path_buf());
+        }
+        // A directory in regular repositories, a file in linked worktrees and submodules.
+        if ancestor.join(".git").exists() {
+            break;
         }
     }
 
@@ -518,6 +533,61 @@ mod tests {
         assert_eq!(
             go_key.manifest_root,
             canonicalize_best_effort(&root.join("services").join("gateway"))
+        );
+    }
+
+    #[test]
+    fn typescript_and_javascript_files_share_one_session_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let keys: Vec<WorkspaceKey> = ["a.ts", "b.tsx", "c.js", "d.jsx", "e.mjs"]
+            .iter()
+            .map(|name| {
+                let file = tmp.path().join(name);
+                fs::write(&file, "export {};").unwrap();
+                resolve_workspace(&file).unwrap()
+            })
+            .collect();
+        assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+
+        fs::write(tmp.path().join("f.py"), "").unwrap();
+        let python = resolve_workspace(&tmp.path().join("f.py")).unwrap();
+        assert_ne!(python.language, keys[0].language);
+    }
+
+    #[test]
+    fn manifest_search_never_leaves_the_git_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path();
+        fs::write(outer.join("Cargo.toml"), "[workspace]").unwrap();
+        fs::write(outer.join("tsconfig.json"), "{}").unwrap();
+
+        let repo = outer.join("repo");
+        let src = repo.join("src");
+        fs::create_dir_all(&src).unwrap();
+        assert_eq!(
+            find_nearest_manifest(&src, Language::Rust).as_deref(),
+            Some(outer)
+        );
+
+        // `.git` is a directory in a regular repository and a file in a linked worktree.
+        fs::create_dir(repo.join(".git")).unwrap();
+        assert_eq!(find_nearest_manifest(&src, Language::Rust), None);
+        let file = src.join("lib.rs");
+        fs::write(&file, "").unwrap();
+        assert_eq!(
+            resolve_workspace(&file).unwrap().manifest_root,
+            canonicalize_best_effort(&repo)
+        );
+        fs::remove_dir(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git"), "gitdir: elsewhere\n").unwrap();
+        assert_eq!(find_nearest_manifest(&src, Language::Rust), None);
+
+        // Manifests in the repository root still count, including fallback ones.
+        fs::write(repo.join("package.json"), "{}").unwrap();
+        assert_eq!(
+            find_nearest_manifest(&src, Language::TypeScript),
+            Some(repo)
         );
     }
 

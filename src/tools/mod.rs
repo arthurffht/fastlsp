@@ -4,6 +4,7 @@ pub mod hook;
 pub mod impact;
 pub mod outline;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,11 +12,10 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::daemon::client::{send_daemon_request, PersistentConnection};
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::daemon::root::{confine_path_in_workspace, resolve_workspace_root, Language};
-use crate::daemon::server::{
-    send_daemon_request, send_daemon_request_ipc_only, DaemonConfig, DaemonState,
-};
+use crate::daemon::server::{DaemonConfig, DaemonState};
 use crate::error::{FastLspError, Result};
 use crate::ipc::IpcRequest;
 use crate::lsp::uri::{strip_windows_verbatim_prefix, uri_to_path};
@@ -27,7 +27,8 @@ use crate::lsp::uri::{strip_windows_verbatim_prefix, uri_to_path};
 /// `PermissionDenied`, a long-lived `ToolBackend::persistent()` instance switches
 /// seamlessly to a warm single-workspace in-process `DaemonState`.
 pub struct ToolBackend {
-    persistent_sandbox: bool,
+    /// Connection reused across requests, or `None` for one-shot commands.
+    connection: Option<PersistentConnection>,
     logger: FileLogger,
     in_process: AsyncMutex<Option<Arc<DaemonState>>>,
 }
@@ -37,17 +38,18 @@ impl ToolBackend {
     /// sandbox fallback on `PermissionDenied`).
     pub fn cli() -> Self {
         Self {
-            persistent_sandbox: false,
+            connection: None,
             logger: FileLogger::new(default_log_dir()),
             in_process: AsyncMutex::new(None),
         }
     }
 
-    /// Creates a long-lived backend (used by `fastlsp mcp`) that keeps a warm
-    /// single-workspace in-process LSP session alive if IPC is sandbox-restricted.
+    /// Creates a long-lived backend (used by `fastlsp mcp`) that keeps its daemon
+    /// connection open, or a warm single-workspace in-process LSP session if IPC is
+    /// sandbox-restricted.
     pub fn persistent(logger: FileLogger) -> Self {
         Self {
-            persistent_sandbox: true,
+            connection: Some(PersistentConnection::default()),
             logger,
             in_process: AsyncMutex::new(None),
         }
@@ -55,16 +57,16 @@ impl ToolBackend {
 
     /// Sends an RPC request to the daemon or the active in-process sandbox session.
     pub async fn request(&self, method: &str, params: Value, auto_start: bool) -> Result<Value> {
-        if !self.persistent_sandbox {
+        let Some(connection) = &self.connection else {
             return send_daemon_request(method, params, auto_start).await;
-        }
+        };
 
         // If already in sandbox fallback mode, reuse the warm single-workspace session directly.
         if let Some(state) = self.in_process.lock().await.clone() {
             return Self::dispatch_in_process(&state, method, params).await;
         }
 
-        match send_daemon_request_ipc_only(method, params.clone(), auto_start).await {
+        match connection.request(method, params.clone(), auto_start).await {
             Ok(val) => Ok(val),
             Err(FastLspError::SandboxFallback(reason)) => {
                 self.logger.warn(
@@ -156,18 +158,41 @@ pub fn format_path_display(path: &Path, cwd: Option<&Path>) -> String {
     clean_path.to_string_lossy().replace('\\', "/")
 }
 
-/// Reads a single 0-based line snippet from a file on disk, trimmed and length-capped.
-pub fn read_line_snippet(path: &Path, line_0based: u32, max_chars: usize) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
-    let line = content.lines().nth(line_0based as usize)?.trim();
-    if line.is_empty() {
-        return None;
+/// Lines of the source files quoted in one response, so that any number of locations in
+/// the same file cost a single read.
+#[derive(Default)]
+pub struct SourceLines {
+    files: HashMap<PathBuf, Vec<String>>,
+}
+
+impl SourceLines {
+    /// Returns all lines of `path`, or none if it cannot be read.
+    pub fn lines(&mut self, path: &Path) -> &[String] {
+        if !self.files.contains_key(path) {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            let lines = content.lines().map(ToString::to_string).collect();
+            self.files.insert(path.to_path_buf(), lines);
+        }
+        self.files.get(path).map_or(&[], Vec::as_slice)
     }
-    if line.chars().count() <= max_chars {
-        Some(line.to_string())
-    } else {
-        let truncated: String = line.chars().take(max_chars.saturating_sub(3)).collect();
-        Some(format!("{truncated}..."))
+
+    /// Returns a single 0-based line of `path`, trimmed and length-capped.
+    pub fn read_line_snippet(
+        &mut self,
+        path: &Path,
+        line_0based: u32,
+        max_chars: usize,
+    ) -> Option<String> {
+        let line = self.lines(path).get(line_0based as usize)?.trim();
+        if line.is_empty() {
+            return None;
+        }
+        if line.chars().count() <= max_chars {
+            Some(line.to_string())
+        } else {
+            let truncated: String = line.chars().take(max_chars.saturating_sub(3)).collect();
+            Some(format!("{truncated}..."))
+        }
     }
 }
 
@@ -248,4 +273,34 @@ fn is_ignored_dir(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| IGNORED.contains(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_lines_are_read_once_per_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("lib.rs");
+        fs::write(&file, "fn a() {}\r\n\n    let long_name = 1;\n").unwrap();
+
+        let mut source = SourceLines::default();
+        assert_eq!(
+            source.read_line_snippet(&file, 0, 100).as_deref(),
+            Some("fn a() {}")
+        );
+        // Every later line comes from memory, even once the file is gone.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(source.read_line_snippet(&file, 1, 100), None);
+        assert_eq!(
+            source.read_line_snippet(&file, 2, 11).as_deref(),
+            Some("let long...")
+        );
+        assert_eq!(source.read_line_snippet(&file, 3, 100), None);
+        assert_eq!(
+            source.read_line_snippet(&tmp.path().join("missing.rs"), 0, 100),
+            None
+        );
+    }
 }

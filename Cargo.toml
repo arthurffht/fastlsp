@@ -60,9 +60,14 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 
-# Runs its own `main`: the test binary doubles as the fake language server it tests against.
+# These run their own `main`: the test binary doubles as the fake language server it tests
+# against.
 [[test]]
 name = "phase1_diagnostics_lifecycle"
+harness = false
+
+[[test]]
+name = "phase2_sessions_and_ipc"
 harness = false
 
 [profile.release]

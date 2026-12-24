@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
+use crate::daemon::client::{query_daemon_status_if_running, stop_daemon_if_running};
 use crate::daemon::logger::default_log_dir;
-use crate::daemon::server::{query_daemon_status_if_running, stop_daemon_if_running};
 use crate::error::{FastLspError, Result};
 
 /// Set to `1` or `true` to disable the passive update check in `doctor` and `ui`.

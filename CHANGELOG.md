@@ -9,16 +9,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `fastlsp check` reports `Server is still indexing; diagnostics not ready yet.` instead of `No diagnostics.` when the server has not analyzed the file yet, and exposes an `indexing` field in its JSON output.
+- `workspace/diagnostic/refresh` is answered, and `check` pulls again so that it never returns a report the server has withdrawn.
 
 ### Changed
 
 - `check` waits for the server's own notifications instead of a fixed 80 ms delay, so results always belong to the latest edit when the server reports in time.
 - Checking a single file returns only that file's diagnostics, and checking a directory leaves out files outside the workspace, such as standard library sources.
 - Only a strictly newer client replaces a running daemon. An older binary is served by a newer daemon that speaks the same protocol instead of restarting it.
+- Workspaces are independent: a language server that starts slowly or answers slowly no longer delays other workspaces, `daemon --status` or the idle watchdog. Concurrent first calls start one server, and a failed start can be retried at once.
+- The MCP server keeps one connection to the daemon, reconnects when the daemon was replaced, and the daemon answers requests on a connection as they finish.
+- Recording a call appends one line to a journal instead of rewriting and flushing `stats.json`. The journal is merged into the unchanged ledger format when it grows.
+- TypeScript and JavaScript files in one project share a language server.
+- The search for a project manifest stops at the root of the git repository.
+- `outline` lists at most 200 symbols, omits the innermost ones first, and says how many were left out.
+- At most 128 documents stay open per language server. The least recently used one is closed and its diagnostics are dropped.
+- Allowlisted binaries with a known server name receive that server's default arguments, such as `--stdio`.
+- `workspace/configuration` is answered per requested section, including dotted paths.
 
 ### Fixed
 
-- An empty pull response no longer erases pushed diagnostics, such as `cargo check` errors from `rust-analyzer`. Edited files are also reported as saved, so those errors are refreshed after each edit.
+- An empty pull response no longer erases pushed diagnostics, such as `cargo check` errors from `rust-analyzer`. Edited files are also reported as saved, so those errors are refreshed after each edit. Opening a file is not reported as a save.
+- File watching and diagnostics for files outside the workspace use bounded memory. When too many changes arrive at once, the server is restarted instead of missing some.
+- On Windows, servers installed by npm, pnpm or yarn as `.cmd` files are started through Node.js directly, without a command interpreter.
+- Requests that the daemon rejects are reported once instead of being sent again.
 - Servers that reject `textDocument/diagnostic` are asked only once per session.
 - A language server that exits is detected immediately and replaced. Its cached diagnostics are never served, its pending requests fail at once, and `daemon --status` no longer lists it.
 - Edits that could not be delivered to the server are sent again, and files deleted from disk are closed and their diagnostics removed.

@@ -311,6 +311,15 @@ mod tests {
 
         drop(first);
         assert!(!socket.exists());
-        UnixServer::bind_at(&socket).expect("the lock must be released with the server");
+
+        // A process forked by a concurrent test shares the lock's file description until it
+        // calls `exec`, so the lock may outlive the server for a moment.
+        let mut attempts = 0;
+        while let Err(err) = UnixServer::bind_at(&socket) {
+            assert!(matches!(err, FastLspError::DaemonUnavailable(_)), "{err}");
+            attempts += 1;
+            assert!(attempts < 100, "the lock must be released with the server");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

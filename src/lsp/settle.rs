@@ -10,6 +10,9 @@ use crate::lsp::client::{LspClient, ServerReadiness};
 /// Extra time for a push that trails a pull response or the end of background work.
 const TRAILING_PUSH_GRACE: Duration = Duration::from_millis(250);
 
+/// Limit on pulls repeated for refresh requests, in case a server answers every pull with one.
+const MAX_REFRESH_PULLS: usize = 5;
+
 /// Upper bounds on how long `check` waits for diagnostics.
 #[derive(Debug, Clone, Copy)]
 pub struct DiagnosticsWait {
@@ -129,6 +132,8 @@ impl LspClient {
         let started = Instant::now();
         let mut activity = self.subscribe_activity();
         let mut settle_count = self.progress().settle_count();
+        let mut refreshes = self.diagnostic_refreshes();
+        let mut refresh_pulls = 0;
         let mut pull = self.refresh_pull(target.uri).await?;
 
         loop {
@@ -137,6 +142,18 @@ impl LspClient {
                 return Err(FastLspError::ServerExited(
                     "process ended while waiting for diagnostics".to_string(),
                 ));
+            }
+
+            // The server changed its mind about everything it answered so far.
+            let latest_refresh = self.diagnostic_refreshes();
+            if latest_refresh != refreshes
+                && refresh_pulls < MAX_REFRESH_PULLS
+                && self.supports_pull_diagnostics()
+            {
+                refreshes = latest_refresh;
+                refresh_pulls += 1;
+                pull = self.refresh_pull(target.uri).await?;
+                continue;
             }
 
             let progress = self.progress();

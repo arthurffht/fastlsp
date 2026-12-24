@@ -6,14 +6,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::bench::local::{format_bench_table, run_local_bench};
+use crate::daemon::client::{
+    query_daemon_status_if_running, send_daemon_request, stop_daemon_if_running,
+};
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{
     default_global_config_path, detect_installed_servers, ServerDetection,
 };
-use crate::daemon::server::{
-    query_daemon_status_if_running, run_foreground_daemon, send_daemon_request,
-    stop_daemon_if_running, DaemonConfig,
-};
+use crate::daemon::server::{run_foreground_daemon, DaemonConfig};
 use crate::error::Result;
 use crate::install::{
     detect_installed_clients, format_install_run_report, print_config_snippet, resolve_home_dir,

@@ -6,12 +6,12 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{
     default_global_config_path, find_executable_in_dir, load_global_config, parse_repo_config,
     resolve_in_path, resolve_server,
 };
 use crate::daemon::root::Language;
-use crate::daemon::server::query_daemon_status_if_running;
 use crate::error::Result;
 use crate::ipc::process_rss_bytes;
 use crate::mcp::stdio::mcp_tools_schema_stats;

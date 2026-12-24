@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use thiserror::Error;
 
 /// Unified error type for `fastlsp` core subsystems.
@@ -58,6 +60,14 @@ pub enum FastLspError {
 
     #[error("operation timed out: {0}")]
     Timeout(String),
+
+    /// The daemon received the request and reported a failure.
+    #[error("daemon error ({code}): {message}")]
+    DaemonRpc { code: i32, message: String },
+
+    /// Starting a session failed. Shared by all requests that were waiting for it.
+    #[error("{0}")]
+    SessionStart(Arc<FastLspError>),
 
     #[error("daemon unavailable: {0}")]
     DaemonUnavailable(String),

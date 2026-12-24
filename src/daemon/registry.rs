@@ -18,6 +18,12 @@ pub struct ServerPreset {
     pub languages: &'static [Language],
 }
 
+impl ServerPreset {
+    fn owned_default_args(&self) -> Vec<String> {
+        self.default_args.iter().map(ToString::to_string).collect()
+    }
+}
+
 /// All trusted built-in language server presets.
 pub const BUILTIN_PRESETS: &[ServerPreset] = &[
     ServerPreset {
@@ -61,6 +67,24 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
 /// Looks up a trusted built-in preset by identifier.
 pub fn preset_by_id(id: &str) -> Option<&'static ServerPreset> {
     BUILTIN_PRESETS.iter().find(|p| p.id == id)
+}
+
+/// Looks up the built-in preset whose server binary has the file name of `path`, ignoring
+/// the extension that Windows executables and launchers carry.
+fn preset_by_binary(path: &Path) -> Option<&'static ServerPreset> {
+    let has_launcher_extension = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        || has_batch_extension(path);
+    let name = if has_launcher_extension {
+        path.file_stem()
+    } else {
+        path.file_name()
+    }?
+    .to_str()?;
+    BUILTIN_PRESETS
+        .iter()
+        .find(|p| p.binary_name.eq_ignore_ascii_case(name))
 }
 
 /// Returns built-in presets ordered by preference for `language`.
@@ -304,6 +328,96 @@ pub struct ResolvedServer {
     pub source: ResolutionSource,
 }
 
+impl ResolvedServer {
+    /// Returns the program and arguments to start this server with.
+    ///
+    /// npm installs servers on Windows as `.cmd` launchers, which only `cmd.exe` can run.
+    /// A launcher in the standard npm format is replaced by the `node` command it stands
+    /// for, so no shell is involved and the child process is the server itself. Any other
+    /// launcher is started as is; the standard library quotes its arguments for `cmd.exe`
+    /// and refuses those it cannot pass on safely.
+    pub fn launch_command(&self) -> (PathBuf, Vec<String>) {
+        #[cfg(windows)]
+        if let Some((node, script)) = resolve_npm_launcher(&self.executable) {
+            let mut args = vec![script.to_string_lossy().into_owned()];
+            args.extend(self.args.iter().cloned());
+            return (node, args);
+        }
+        (self.executable.clone(), self.args.clone())
+    }
+}
+
+/// Resolves an npm `.cmd` launcher to its `node` executable and entry script.
+#[cfg(windows)]
+fn resolve_npm_launcher(launcher: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !has_batch_extension(launcher) {
+        return None;
+    }
+    // Neither `node` nor the batch parser accepts extended-length paths.
+    let launcher = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
+        launcher.to_str()?,
+    ));
+    let dir = launcher.parent()?;
+    let script = dir.join(parse_npm_launcher(&fs::read_to_string(&launcher).ok()?)?);
+    if !script.is_file() {
+        return None;
+    }
+    // Launchers prefer a `node` next to them over the one in `PATH`.
+    let node = Some(dir.join("node.exe"))
+        .filter(|local| local.is_file())
+        .or_else(|| {
+            resolve_all_in_path("node")
+                .into_iter()
+                .find(|node| !has_batch_extension(node))
+        })?;
+    Some((node, script))
+}
+
+fn has_batch_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+/// Extracts the entry script, relative to the launcher, from the `node` invocation in an
+/// npm, pnpm, or Yarn `.cmd` launcher.
+///
+/// Returns `None` for anything a plain `node <script> <args>` would not reproduce, such as
+/// extra `node` flags or a customized module search path.
+#[cfg(any(windows, test))]
+fn parse_npm_launcher(contents: &str) -> Option<&str> {
+    const LAUNCHER_DIRS: &[&str] = &["%~dp0\\", "%dp0%\\"];
+    if contents.contains("NODE_PATH") {
+        return None;
+    }
+
+    let mut script = None;
+    for line in contents.lines() {
+        let Some(command) = line.trim_end().strip_suffix("%*") else {
+            continue;
+        };
+        let (program, quoted) = command.trim_end().strip_suffix('"')?.rsplit_once('"')?;
+        let relative = LAUNCHER_DIRS
+            .iter()
+            .find_map(|dir| quoted.strip_prefix(dir))?;
+        let is_script = [".js", ".cjs", ".mjs"]
+            .iter()
+            .any(|ext| relative.ends_with(ext));
+        // The program directly precedes the script: `node`, a quoted path to it, or the
+        // variable that holds one of both.
+        let program = program.trim_end();
+        let is_node = program.ends_with("\"%_prog%\"")
+            || program.ends_with("\\node.exe\"")
+            || matches!(program.split_whitespace().last(), Some("node" | "@node"));
+        // Both branches of a launcher have to start the same script.
+        if !is_script || !is_node || script.is_some_and(|known| known != relative) {
+            return None;
+        }
+        script = Some(relative);
+    }
+    // A percent sign would be expanded by `cmd.exe` but not by `node`.
+    script.filter(|path| !path.contains('%'))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResolutionSource {
@@ -327,10 +441,15 @@ pub fn resolve_server(
         if let Some(selection) = repo_cfg.servers.get(lang_key) {
             match selection {
                 RepoServerSelection::AllowlistedBinary(path) => {
+                    // Known servers do not speak LSP over stdio without their usual flags,
+                    // and a repository must not be able to supply any itself.
+                    let args = preset_by_binary(path)
+                        .map(ServerPreset::owned_default_args)
+                        .unwrap_or_default();
                     return Ok(ResolvedServer {
                         preset_id: "custom-allowlisted".to_string(),
                         executable: path.clone(),
-                        args: Vec::new(),
+                        args,
                         source: ResolutionSource::AllowlistedConfig,
                     });
                 }
@@ -378,11 +497,7 @@ fn locate_preset_binary(
     language: Language,
     workspace_root: &Path,
 ) -> Option<ResolvedServer> {
-    let args: Vec<String> = preset
-        .default_args
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let args = preset.owned_default_args();
 
     // Workspace-local discovery first (`.venv` for Python, `node_modules/.bin` for TS/JS).
     match language {
@@ -495,7 +610,13 @@ pub fn find_executable_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> 
         }
 
         let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string());
-        for ext in pathext.split(';').filter(|s| !s.is_empty()) {
+        // Skip script types such as `.JS`, which need an interpreter to be started.
+        let startable = |ext: &str| {
+            ["exe", "com", "cmd", "bat"]
+                .iter()
+                .any(|known| ext.trim_start_matches('.').eq_ignore_ascii_case(known))
+        };
+        for ext in pathext.split(';').filter(|ext| startable(ext)) {
             let ext_clean = if ext.starts_with('.') {
                 ext.to_string()
             } else {
@@ -642,6 +763,132 @@ preset = "evil-custom-lsp"
             parsed.servers.get("rust"),
             Some(&RepoServerSelection::AllowlistedBinary(custom_bin))
         );
+    }
+
+    #[test]
+    fn allowlisted_known_servers_keep_their_required_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolve = |name: &str| {
+            let repo = RepoConfig {
+                servers: HashMap::from([(
+                    "typescript".to_string(),
+                    RepoServerSelection::AllowlistedBinary(tmp.path().join(name)),
+                )]),
+            };
+            resolve_server(
+                Language::TypeScript,
+                tmp.path(),
+                &GlobalConfig::default(),
+                Some(&repo),
+            )
+            .unwrap()
+        };
+
+        for name in [
+            "typescript-language-server",
+            "typescript-language-server.cmd",
+            "vtsls.CMD",
+            "pyright-langserver.exe",
+        ] {
+            let resolved = resolve(name);
+            assert_eq!(resolved.args, ["--stdio"], "{name}");
+            assert_eq!(resolved.executable, tmp.path().join(name));
+        }
+        assert_eq!(resolve("gopls").args, ["serve"]);
+        for name in ["rust-analyzer", "my-custom-lsp", "vtsls.old"] {
+            assert!(resolve(name).args.is_empty(), "{name}");
+        }
+    }
+
+    const NPM_LAUNCHER: &str = r#"@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+  SET PATHEXT=%PATHEXT:;.JS;=;%
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\pyright\langserver.index.js" %*
+"#;
+
+    const PNPM_LAUNCHER: &str = r#"@IF EXIST "%~dp0\node.exe" (
+  "%~dp0\node.exe"  "%~dp0\..\vtsls\bin\vtsls.mjs" %*
+) ELSE (
+  @SET PATHEXT=%PATHEXT:;.JS;=;%
+  node  "%~dp0\..\vtsls\bin\vtsls.mjs" %*
+)
+"#;
+
+    #[test]
+    fn npm_launchers_are_reduced_to_their_entry_script() {
+        assert_eq!(
+            parse_npm_launcher(NPM_LAUNCHER),
+            Some(r"..\pyright\langserver.index.js")
+        );
+        assert_eq!(
+            parse_npm_launcher(PNPM_LAUNCHER),
+            Some(r"..\vtsls\bin\vtsls.mjs")
+        );
+        assert_eq!(
+            parse_npm_launcher(&NPM_LAUNCHER.replace('\n', "\r\n")),
+            Some(r"..\pyright\langserver.index.js")
+        );
+
+        for unsupported in [
+            // Flags, a module path, or another interpreter would be lost.
+            NPM_LAUNCHER.replace("\"%_prog%\" ", "\"%_prog%\" --max-old-space-size=4096 "),
+            PNPM_LAUNCHER.replacen("@IF", "@SET NODE_PATH=C:\\x\n@IF", 1),
+            NPM_LAUNCHER.replace(".js\"", ".sh\""),
+            PNPM_LAUNCHER.replacen("vtsls.mjs", "other.mjs", 1),
+            "@\"C:\\tools\\vtsls.exe\" %*\r\n".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(parse_npm_launcher(&unsupported), None, "{unsupported}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_starts_node_directly_with_the_server_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Discovery works on canonical paths, which carry an extended-length prefix.
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("node_modules").join(".bin");
+        let package = root.join("node_modules").join("pyright");
+        fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("pyright-langserver.cmd");
+        fs::write(&launcher, NPM_LAUNCHER).unwrap();
+        fs::write(bin.join("node.exe"), "stub").unwrap();
+        let server = ResolvedServer {
+            preset_id: "pyright".to_string(),
+            executable: launcher.clone(),
+            args: vec!["--stdio".to_string()],
+            source: ResolutionSource::WorkspaceNodeModules,
+        };
+
+        // Without the script the launcher is left alone and reports the problem itself.
+        assert_eq!(
+            server.launch_command(),
+            (launcher, vec!["--stdio".to_string()])
+        );
+
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("langserver.index.js"), "").unwrap();
+        let (program, args) = server.launch_command();
+        assert_eq!(program.file_name().unwrap(), "node.exe");
+        assert!(!program.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(args.len(), 2);
+        assert!(!args[0].starts_with(r"\\?\"), "{}", args[0]);
+        assert!(Path::new(&args[0]).is_file(), "{}", args[0]);
+        assert_eq!(args[1], "--stdio");
     }
 
     #[test]

@@ -2,7 +2,7 @@ mod client;
 pub use client::{detect_client, normalize_client_label};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::daemon::root::{
     canonicalize_best_effort, detect_git_worktree, resolve_workspace, Language,
 };
-use crate::error::Result;
+use crate::error::{FastLspError, Result};
 use crate::lsp::uri::strip_windows_verbatim_prefix;
 
 /// Schema version for persisted `stats.json` files.
@@ -21,6 +21,9 @@ pub const STATS_LEDGER_VERSION: u32 = 2;
 
 /// Maximum number of recent tool invocations kept in the rolling ring buffer.
 pub const MAX_RECENT_CALLS: usize = 50;
+
+/// Journal size at which recorded calls are folded into the ledger, a few hundred calls.
+const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 
 /// Environment variable override for the local stats file path (useful for isolated tests).
 pub const STATS_PATH_ENV: &str = "FASTLSP_STATS_PATH";
@@ -356,8 +359,45 @@ pub fn load_default_ledger() -> Result<StatsLedger> {
     load_ledger_from(&default_stats_path())
 }
 
-/// Loads a `StatsLedger` from `path`, returning a fresh empty ledger if the file does not exist.
+/// Loads the ledger at `path` including the calls still waiting in its journal, returning a
+/// fresh empty ledger if neither file exists.
 pub fn load_ledger_from(path: &Path) -> Result<StatsLedger> {
+    let pending = read_journal(&journal_path(path))?;
+    load_with_pending(path, pending)
+}
+
+/// Loads the ledger file at `path` and applies `pending` calls in order.
+fn load_with_pending(path: &Path, pending: Vec<CallRecord>) -> Result<StatsLedger> {
+    let mut ledger = load_ledger_file(path)?;
+    if let Some(first) = pending.first().filter(|_| ledger.total_calls == 0) {
+        ledger.started_at_unix_ms = ledger.started_at_unix_ms.min(first.timestamp_unix_ms);
+    }
+    for record in pending {
+        ledger.record(record);
+    }
+    Ok(ledger)
+}
+
+/// Path of the append-only journal that belongs to the ledger at `path`.
+fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".pending");
+    path.with_file_name(name)
+}
+
+/// Reads journaled calls, skipping lines cut short by a crash.
+fn read_journal(journal: &Path) -> Result<Vec<CallRecord>> {
+    match fs::read(journal) {
+        Ok(raw) => Ok(raw
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn load_ledger_file(path: &Path) -> Result<StatsLedger> {
     if !path.is_file() {
         return Ok(StatsLedger::new(now_unix_ms()));
     }
@@ -409,6 +449,10 @@ pub fn load_ledger_from(path: &Path) -> Result<StatsLedger> {
 }
 
 /// Atomically persists `ledger` to `path` via write-to-temp-file and rename in the same directory.
+///
+/// Readers always see a complete file. The data is deliberately not flushed to the device:
+/// an `fsync` costs more than most semantic calls, and all that a power failure can lose
+/// here is usage statistics.
 pub fn save_ledger_atomic(path: &Path, ledger: &StatsLedger) -> Result<()> {
     let parent = path
         .parent()
@@ -416,7 +460,8 @@ pub fn save_ledger_atomic(path: &Path, ledger: &StatsLedger) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let payload = serde_json::to_vec_pretty(ledger)?;
+    let mut payload = serde_json::to_vec(ledger)?;
+    payload.push(b'\n');
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
@@ -430,8 +475,6 @@ pub fn save_ledger_atomic(path: &Path, ledger: &StatsLedger) -> Result<()> {
             .create_new(true)
             .open(&tmp_path)?;
         tmp_file.write_all(&payload)?;
-        tmp_file.write_all(b"\n")?;
-        tmp_file.sync_all()?;
     }
 
     if let Err(err) = replace_file_atomic(&tmp_path, path) {
@@ -480,6 +523,10 @@ pub fn reset_ledger_at(path: &Path) -> Result<StatsLedger> {
     let _guard = LEDGER_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match fs::remove_file(journal_path(path)) {
+        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
     let fresh = StatsLedger::new(now_unix_ms());
     save_ledger_atomic(path, &fresh)?;
     Ok(fresh)
@@ -492,20 +539,76 @@ pub(crate) fn record_baseline(
     baseline_ms: u64,
 ) -> Result<()> {
     let _guard = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ledger = load_ledger_from(path)?;
-    let timestamp_unix_ms = now_unix_ms();
-    ledger.updated_at_unix_ms = timestamp_unix_ms;
-    ledger.workspace_baselines.insert(
-        normalize_display_path(root),
-        WorkspaceBaseline {
-            baseline_ms,
-            command,
-            timestamp_unix_ms,
-        },
-    );
-    ledger.unify_workspaces();
-    ledger.has_measured_baseline = true;
-    save_ledger_atomic(path, &ledger)
+    // Calls made before the baseline existed must not be compared with it.
+    update_ledger(path, |ledger| {
+        let timestamp_unix_ms = now_unix_ms();
+        ledger.updated_at_unix_ms = timestamp_unix_ms;
+        ledger.workspace_baselines.insert(
+            normalize_display_path(root),
+            WorkspaceBaseline {
+                baseline_ms,
+                command,
+                timestamp_unix_ms,
+            },
+        );
+        ledger.unify_workspaces();
+        ledger.has_measured_baseline = true;
+    })
+}
+
+/// Folds the journal into the ledger at `path`, applies `change`, and saves the result.
+///
+/// The journal is renamed first, so calls other processes record meanwhile start a new one.
+fn update_ledger(path: &Path, change: impl FnOnce(&mut StatsLedger)) -> Result<()> {
+    let journal = journal_path(path);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let claimed = journal.with_extension(format!("pending.{}.{seq}", std::process::id()));
+    let has_pending = match fs::rename(&journal, &claimed) {
+        Ok(()) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+
+    let folded = read_journal(&claimed).and_then(|pending| {
+        let mut ledger = match load_with_pending(path, pending.clone()) {
+            // A damaged ledger cannot be recovered; start over instead of never recording again.
+            Err(FastLspError::Json(_)) => {
+                let mut fresh = StatsLedger::new(now_unix_ms());
+                pending.into_iter().for_each(|record| fresh.record(record));
+                fresh
+            }
+            loaded => loaded?,
+        };
+        change(&mut ledger);
+        save_ledger_atomic(path, &ledger)
+    });
+    if has_pending {
+        if folded.is_ok() {
+            let _ = fs::remove_file(&claimed);
+        } else if let Ok(raw) = fs::read(&claimed) {
+            // Keep the calls for the next attempt.
+            if append_to_file(&journal, &raw).is_ok() {
+                let _ = fs::remove_file(&claimed);
+            }
+        }
+    }
+    folded
+}
+
+/// Appends `bytes` with a single write and returns the resulting file size.
+fn append_to_file(path: &Path, bytes: &[u8]) -> std::io::Result<u64> {
+    let open = || OpenOptions::new().append(true).create(true).open(path);
+    let mut file = match open() {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            open()?
+        }
+        opened => opened?,
+    };
+    file.write_all(bytes)?;
+    Ok(file.metadata()?.len())
 }
 
 // Only `check` and `hook` replace a CLI check run measured by `fastlsp bench`.
@@ -584,15 +687,22 @@ pub(crate) fn record_for_client(
     let _ = append_record_to(&default_stats_path(), record);
 }
 
-/// Appends `record` atomically to the ledger stored at `path`.
-pub fn append_record_to(path: &Path, record: CallRecord) -> Result<StatsLedger> {
+/// Records a call for the ledger stored at `path`.
+///
+/// Only a line is appended to the journal. Rewriting the ledger on every call would also
+/// mean reading back a file that was just modified, which on-access virus scanners make
+/// slower than the rest of a warm call.
+pub fn append_record_to(path: &Path, record: CallRecord) -> Result<()> {
+    let mut line = serde_json::to_vec(&record)?;
+    line.push(b'\n');
     let _guard = LEDGER_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut ledger = load_ledger_from(path).unwrap_or_else(|_| StatsLedger::new(now_unix_ms()));
-    ledger.record(record);
-    save_ledger_atomic(path, &ledger)?;
-    Ok(ledger)
+    if append_to_file(&journal_path(path), &line)? >= MAX_JOURNAL_BYTES {
+        // The call is recorded either way; a failed fold is retried by the next one.
+        let _ = update_ledger(path, |_| {});
+    }
+    Ok(())
 }
 
 /// Formats a `StatsSnapshot` into a clean, readable terminal summary table.
@@ -914,6 +1024,78 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn ledger_is_stored_compactly_and_reads_pretty_printed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stats.json");
+        append_record_to(&path, sample_record(1, "check", "rust", 28)).unwrap();
+        update_ledger(&path, |_| {}).unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.lines().count(), 1, "expected compact JSON: {raw}");
+
+        // Ledgers written by earlier releases are indented.
+        let ledger = load_ledger_from(&path).unwrap();
+        fs::write(&path, serde_json::to_vec_pretty(&ledger).unwrap()).unwrap();
+        assert_eq!(load_ledger_from(&path).unwrap(), ledger);
+        append_record_to(&path, sample_record(2, "check", "rust", 28)).unwrap();
+        assert_eq!(load_ledger_from(&path).unwrap().total_calls, 2);
+    }
+
+    #[test]
+    fn recording_leaves_the_ledger_alone_until_the_journal_is_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stats.json");
+        let journal = journal_path(&path);
+        reset_ledger_at(&path).unwrap();
+        let untouched = fs::read(&path).unwrap();
+
+        let mut calls = 0;
+        loop {
+            append_record_to(&path, sample_record(calls, "check", "rust", 5)).unwrap();
+            calls += 1;
+            if !journal.exists() {
+                break;
+            }
+            assert_eq!(fs::read(&path).unwrap(), untouched);
+            assert!(fs::metadata(&journal).unwrap().len() < MAX_JOURNAL_BYTES);
+        }
+        assert!(calls > 100, "folded after only {calls} calls");
+        assert_eq!(load_ledger_file(&path).unwrap().total_calls, calls);
+
+        // Nothing is lost or counted twice across the fold.
+        append_record_to(&path, sample_record(calls, "check", "rust", 5)).unwrap();
+        assert_eq!(load_ledger_from(&path).unwrap().total_calls, calls + 1);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn journal_survives_torn_lines_failed_folds_and_damaged_ledgers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stats.json");
+        let journal = journal_path(&path);
+        append_record_to(&path, sample_record(1, "check", "rust", 5)).unwrap();
+        append_to_file(&journal, b"{\"timestamp_unix_ms\":17\n").unwrap();
+        append_record_to(&path, sample_record(2, "check", "rust", 5)).unwrap();
+        let ledger = load_ledger_from(&path).unwrap();
+        assert_eq!(ledger.total_calls, 2);
+        assert_eq!(
+            ledger.started_at_unix_ms,
+            sample_record(1, "check", "rust", 5).timestamp_unix_ms
+        );
+
+        // A directory in place of the ledger makes saving fail.
+        fs::create_dir_all(path.join("blocked")).unwrap();
+        assert!(update_ledger(&path, |_| {}).is_err());
+        fs::remove_dir_all(&path).unwrap();
+        assert_eq!(load_ledger_from(&path).unwrap().total_calls, 2);
+
+        fs::write(&path, "{ damaged").unwrap();
+        update_ledger(&path, |_| {}).unwrap();
+        assert_eq!(load_ledger_from(&path).unwrap().total_calls, 2);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]

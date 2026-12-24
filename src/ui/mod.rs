@@ -12,8 +12,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::time::timeout;
 
+use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{detect_installed_servers, resolve_in_path, ServerDetection};
-use crate::daemon::server::query_daemon_status_if_running;
 use crate::error::Result;
 use crate::ipc::{ipc_endpoint_display, process_rss_bytes};
 use crate::stats::{load_default_ledger, reset_default_ledger, StatsLedger};

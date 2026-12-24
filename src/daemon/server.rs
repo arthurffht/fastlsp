@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio::time::{interval, sleep};
+use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell, Semaphore};
+use tokio::time::{interval, sleep, timeout};
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::daemon::registry::{
@@ -16,15 +17,16 @@ use crate::daemon::registry::{
 };
 use crate::daemon::root::{
     confine_path_to_workspace, is_path_within_root, resolve_workspace, resolve_workspace_root,
-    GitHeadWatcher, WorkspaceKey,
+    GitHeadWatcher, Language, WorkspaceKey,
 };
 use crate::daemon::sync::{
     DocumentSyncState, FileChangeType, FileSnapshot, SyncAction, WorkspaceWatcher,
+    DEFAULT_MAX_OPEN_DOCUMENTS,
 };
 use crate::error::{FastLspError, Result};
 use crate::ipc::{
     evaluate_handshake, ipc_endpoint_display, process_rss_bytes, read_frame, write_frame,
-    HandshakeAction, HandshakeRequest, HandshakeResponse, IpcRequest, IpcResponse,
+    HandshakeAction, HandshakeRequest, IpcRequest, IpcResponse,
 };
 use crate::lsp::client::LspClient;
 use crate::lsp::diagnostics::MAX_DIAGNOSTICS_CAP;
@@ -54,6 +56,12 @@ pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_
 /// Default per-child language server RSS watchdog threshold (2 GiB).
 pub const DEFAULT_MAX_CHILD_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Maximum number of requests handled at the same time for one client connection.
+const MAX_CONNECTION_REQUESTS: usize = 32;
+
+/// Time granted to open connections to deliver their last responses on shutdown.
+const CONNECTION_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
 /// Parses and clamps an optional `FASTLSP_IDLE_TIMEOUT_SECS` value into a safe `Duration`.
 ///
 /// Missing, empty, or invalid values fall back to `DEFAULT_IDLE_TTL` (900s).
@@ -78,6 +86,8 @@ pub fn resolve_idle_timeout_from_env() -> Duration {
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub max_workspaces: usize,
+    /// Documents kept open per language server before the least recently used is closed.
+    pub max_open_documents: usize,
     pub idle_ttl: Duration,
     pub max_child_rss_bytes: u64,
     pub log_dir: PathBuf,
@@ -88,6 +98,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             max_workspaces: DEFAULT_MAX_WORKSPACES,
+            max_open_documents: DEFAULT_MAX_OPEN_DOCUMENTS,
             idle_ttl: resolve_idle_timeout_from_env(),
             max_child_rss_bytes: DEFAULT_MAX_CHILD_RSS_BYTES,
             log_dir: default_log_dir(),
@@ -180,55 +191,156 @@ pub struct ActiveWorkspaceInfo {
     pub rss_bytes: Option<u64>,
 }
 
+/// A running language server together with everything needed to keep it in sync.
+///
+/// Sessions are shared by concurrent requests. Only document synchronization takes a lock,
+/// and only the one of the session concerned.
 struct WorkspaceSession {
     client: Arc<LspClient>,
+    preset_id: String,
+    watcher: Option<WorkspaceWatcher>,
+    /// Records the branch the server was started on.
+    git_head: Option<GitHeadWatcher>,
     /// Held while sending document notifications, so concurrent requests cannot reorder
     /// them or observe a version before the server has received it.
-    sync: Arc<AsyncMutex<DocumentSyncState>>,
-    started_at: SystemTime,
-    watcher: Option<WorkspaceWatcher>,
-    git_head: Option<GitHeadWatcher>,
-    preset_id: String,
+    documents: AsyncMutex<DocumentSyncState>,
 }
 
+impl WorkspaceSession {
+    /// Returns why this session can no longer be used, if that is the case.
+    fn stale_reason(&self) -> Option<String> {
+        // Never serve results cached by a process that no longer exists.
+        if !self.client.is_alive() {
+            return Some("language server exited".to_string());
+        }
+        if self
+            .watcher
+            .as_ref()
+            .is_some_and(WorkspaceWatcher::overflowed)
+        {
+            return Some("too many files changed to report them one by one".to_string());
+        }
+        // Compare against the branch at startup without updating it, so that every
+        // concurrent request notices the switch.
+        let switch = self.git_head.clone()?.check_changed()?;
+        Some(format!(
+            "branch switched from {} to {}",
+            switch.previous, switch.current
+        ))
+    }
+
+    fn take_watched_events(&self) -> Vec<(String, FileChangeType)> {
+        self.watcher
+            .iter()
+            .flat_map(WorkspaceWatcher::drain_pending)
+            .map(|event| (event.uri, event.change_type))
+            .collect()
+    }
+
+    /// Sends `didClose` for `path` and forgets the document and its diagnostics.
+    async fn close_document(&self, documents: &mut DocumentSyncState, path: &Path) -> Result<()> {
+        let uri = path_to_uri(path)?;
+        self.client.did_close(&uri).await?;
+        documents.forget(path);
+        if let Ok(mut store) = self.client.diagnostics_store().lock() {
+            store.clear_uri(&uri);
+        }
+        Ok(())
+    }
+
+    /// Closes tracked documents that were deleted from disk.
+    async fn close_deleted(&self, documents: &mut DocumentSyncState) -> Result<()> {
+        for path in documents.deleted_files() {
+            self.close_document(documents, &path).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Place of one workspace in the pool.
+///
+/// The cell is filled by the first request for the workspace while concurrent ones wait for
+/// its outcome, so a server is never started twice. A failed start is shared with those
+/// waiting and then removed from the pool, which lets later requests try again.
+type SessionSlot = OnceCell<std::result::Result<Arc<WorkspaceSession>, Arc<FastLspError>>>;
+
+fn ready_session(slot: &SessionSlot) -> Option<&Arc<WorkspaceSession>> {
+    slot.get().and_then(|outcome| outcome.as_ref().ok())
+}
+
+/// Bookkeeping of all sessions. Its lock only guards lookups and is never held while
+/// waiting for a language server or the disk.
 struct SessionPool {
-    sessions: HashMap<WorkspaceKey, WorkspaceSession>,
+    slots: HashMap<WorkspaceKey, Arc<SessionSlot>>,
+    /// Use order of the sessions that finished starting.
     lru: WorkspaceLru<WorkspaceKey>,
+    /// Set on shutdown, after which no session is started anymore.
+    closed: bool,
 }
 
 impl SessionPool {
     fn new(max_workspaces: usize) -> Self {
         Self {
-            sessions: HashMap::new(),
+            slots: HashMap::new(),
             lru: WorkspaceLru::new(max_workspaces),
+            closed: false,
         }
     }
 
-    fn remove(&mut self, key: &WorkspaceKey) -> Option<Arc<LspClient>> {
+    fn remove(&mut self, key: &WorkspaceKey) -> Option<Arc<WorkspaceSession>> {
         self.lru.remove(key);
-        self.sessions.remove(key).map(|session| session.client)
+        ready_session(&*self.slots.remove(key)?).cloned()
+    }
+
+    /// Returns true while `slot` has not been removed or replaced.
+    fn is_current(&self, key: &WorkspaceKey, slot: &Arc<SessionSlot>) -> bool {
+        self.slots
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, slot))
+    }
+
+    fn ready(&self) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+        self.slots
+            .iter()
+            .filter_map(|(key, slot)| Some((key.clone(), Arc::clone(ready_session(slot)?))))
+            .collect()
     }
 
     /// Removes every session whose language server process is gone.
-    fn take_dead(&mut self) -> Vec<(WorkspaceKey, Arc<LspClient>)> {
-        let dead: Vec<WorkspaceKey> = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| !session.client.is_alive())
-            .map(|(key, _)| key.clone())
-            .collect();
-        dead.into_iter()
-            .filter_map(|key| self.remove(&key).map(|client| (key, client)))
-            .collect()
+    fn take_dead(&mut self) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+        let mut dead = self.ready();
+        dead.retain(|(_, session)| !session.client.is_alive());
+        for (key, _) in &dead {
+            self.remove(key);
+        }
+        dead
+    }
+
+    /// Drops slots left empty by requests that were cancelled while starting a server.
+    fn drop_abandoned(&mut self) {
+        self.slots
+            .retain(|_, slot| slot.initialized() || Arc::strong_count(slot) > 1);
     }
 }
 
 /// A document the language server has received, ready to be queried.
 struct SyncedDocument {
     client: Arc<LspClient>,
+    path: PathBuf,
     uri: String,
-    content: String,
+    /// Content read while syncing, or `None` when the document was already up to date.
+    text: Option<String>,
     snapshot: FileSnapshot,
+}
+
+impl SyncedDocument {
+    /// Returns the document content, reading the file only if syncing did not.
+    fn take_text(&mut self) -> Result<String> {
+        match self.text.take() {
+            Some(text) => Ok(text),
+            None => Ok(fs::read_to_string(&self.path)?),
+        }
+    }
 }
 
 /// Shared daemon state handling multi-workspace LSP routing, watchdogs, and shutdown.
@@ -236,39 +348,42 @@ pub struct DaemonState {
     config: DaemonConfig,
     logger: FileLogger,
     started_at: Instant,
-    last_activity: AsyncMutex<Instant>,
-    pool: AsyncMutex<SessionPool>,
+    last_activity: Mutex<Instant>,
+    pool: Mutex<SessionPool>,
     shutdown_tx: watch::Sender<bool>,
+    connections_accepted: AtomicU64,
+    open_connections: watch::Sender<usize>,
     #[cfg(windows)]
     job_object: Option<Arc<crate::ipc::windows::ChildJobObject>>,
 }
 
-struct AcquiredSession {
-    client: Arc<LspClient>,
-    sync: Arc<AsyncMutex<DocumentSyncState>>,
-    started_at: SystemTime,
-    watched_events: Vec<(String, FileChangeType)>,
+/// Locks daemon bookkeeping, which every critical section leaves in a consistent state.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Shuts down replaced clients in the background.
-fn retire_clients(clients: Vec<Arc<LspClient>>) {
-    for client in clients {
-        tokio::spawn(async move { client.shutdown().await });
+/// Shuts down replaced sessions in the background.
+fn retire_sessions(sessions: impl IntoIterator<Item = Arc<WorkspaceSession>>) {
+    for session in sessions {
+        tokio::spawn(async move { session.client.shutdown().await });
     }
 }
 
-/// Sends `didClose` for tracked documents that were deleted from disk and forgets their
-/// diagnostics.
-async fn close_deleted(client: &LspClient, sync: &mut DocumentSyncState) -> Result<()> {
-    for path in sync.deleted_files() {
-        let uri = path_to_uri(&path)?;
-        client.did_close(&uri).await?;
-        sync.forget(&path);
-        if let Ok(mut store) = client.diagnostics_store().lock() {
-            store.clear_uri(&uri);
-        }
+/// Counts a client connection as open until its last response has been written.
+struct ConnectionGuard(Arc<DaemonState>);
+
+impl ConnectionGuard {
+    fn new(state: Arc<DaemonState>) -> Self {
+        state.connections_accepted.fetch_add(1, Ordering::Relaxed);
+        state.open_connections.send_modify(|open| *open += 1);
+        Self(state)
     }
-    Ok(())
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.open_connections.send_modify(|open| *open -= 1);
+    }
 }
 
 impl DaemonState {
@@ -288,12 +403,14 @@ impl DaemonState {
 
         let now = Instant::now();
         let state = Arc::new(Self {
-            pool: AsyncMutex::new(SessionPool::new(config.max_workspaces)),
+            pool: Mutex::new(SessionPool::new(config.max_workspaces)),
             config,
             logger,
             started_at: now,
-            last_activity: AsyncMutex::new(now),
+            last_activity: Mutex::new(now),
             shutdown_tx,
+            connections_accepted: AtomicU64::new(0),
+            open_connections: watch::Sender::new(0),
             #[cfg(windows)]
             job_object,
         });
@@ -304,84 +421,84 @@ impl DaemonState {
         let _ = self.shutdown_tx.send(true);
     }
 
-    async fn record_activity(&self) {
-        let mut guard = self.last_activity.lock().await;
-        *guard = Instant::now();
+    fn record_activity(&self) {
+        *lock(&self.last_activity) = Instant::now();
     }
 
-    /// Gracefully shuts down every active child language server.
+    /// Gracefully shuts down every active child language server and refuses to start more.
     pub async fn shutdown_all_sessions(&self) {
-        let clients: Vec<Arc<LspClient>> = {
-            let mut pool = self.pool.lock().await;
-            let drained: Vec<Arc<LspClient>> =
-                pool.sessions.drain().map(|(_, s)| s.client).collect();
+        let slots = {
+            let mut pool = lock(&self.pool);
+            pool.closed = true;
             pool.lru = WorkspaceLru::new(self.config.max_workspaces);
-            drained
+            std::mem::take(&mut pool.slots)
         };
-
-        for client in clients {
-            client.shutdown().await;
+        // A server that is still starting is shut down by the request that starts it.
+        let shutdowns: Vec<_> = slots
+            .values()
+            .filter_map(|slot| ready_session(slot).cloned())
+            .map(|session| tokio::spawn(async move { session.client.shutdown().await }))
+            .collect();
+        for shutdown in shutdowns {
+            let _ = shutdown.await;
         }
     }
 
-    async fn run_watchdog_tick(&self) {
-        let now = Instant::now();
-        let mut to_shutdown: Vec<(WorkspaceKey, Arc<LspClient>, String)> = Vec::new();
+    /// Waits up to `limit` for open connections to deliver their last responses.
+    async fn drain_connections(&self, limit: Duration) {
+        let mut open = self.open_connections.subscribe();
+        let _ = timeout(limit, open.wait_for(|open| *open == 0)).await;
+    }
 
-        {
-            let mut pool = self.pool.lock().await;
+    fn run_watchdog_tick(&self) {
+        let now = Instant::now();
+        let mut evicted: Vec<(WorkspaceKey, Arc<WorkspaceSession>, String)> = Vec::new();
+
+        let sessions = {
+            let mut pool = lock(&self.pool);
+            pool.drop_abandoned();
 
             // 1. Evict workspaces exceeding idle TTL (default 15 minutes).
-            let idle_keys = pool.lru.evict_idle(now, self.config.idle_ttl);
-            for key in idle_keys {
-                if let Some(session) = pool.sessions.remove(&key) {
-                    to_shutdown.push((key, session.client, "idle TTL expired".to_string()));
+            for key in pool.lru.evict_idle(now, self.config.idle_ttl) {
+                if let Some(session) = pool.remove(&key) {
+                    evicted.push((key, session, "idle TTL expired".to_string()));
                 }
             }
 
             // 2. Drop sessions whose language server exited on its own.
-            for (key, client) in pool.take_dead() {
-                to_shutdown.push((key, client, "language server exited".to_string()));
+            for (key, session) in pool.take_dead() {
+                evicted.push((key, session, "language server exited".to_string()));
             }
+            pool.ready()
+        };
 
-            // 3. Per-child RSS watchdog check.
-            let mut rss_exceeded = Vec::new();
-            for (key, session) in &pool.sessions {
-                if let Some(pid) = session.client.child_pid() {
-                    if let Some(rss) = process_rss_bytes(pid) {
-                        if rss > self.config.max_child_rss_bytes {
-                            rss_exceeded.push((key.clone(), pid, rss));
-                        }
-                    }
-                }
-            }
-
-            for (key, pid, rss) in rss_exceeded {
-                if let Some(client) = pool.remove(&key) {
-                    to_shutdown.push((
-                        key,
-                        client,
-                        format!(
-                            "child PID {pid} RSS ({} MB) exceeded limit ({} MB)",
-                            rss / (1024 * 1024),
-                            self.config.max_child_rss_bytes / (1024 * 1024)
-                        ),
-                    ));
-                }
-            }
-
-            // 4. Shutdown daemon itself if completely idle for TTL with zero active sessions.
-            if pool.sessions.is_empty() {
-                let last = *self.last_activity.lock().await;
-                if now.saturating_duration_since(last) >= self.config.idle_ttl {
-                    self.logger
-                        .info("daemon:watchdog", "daemon idle TTL reached; shutting down");
-                    self.request_shutdown();
-                }
+        // 3. Per-child RSS watchdog check.
+        for (key, session) in sessions {
+            let Some(pid) = session.client.child_pid() else {
+                continue;
+            };
+            let Some(rss) = process_rss_bytes(pid) else {
+                continue;
+            };
+            if rss > self.config.max_child_rss_bytes && self.remove_session(&key, &session) {
+                let reason = format!(
+                    "child PID {pid} RSS ({} MB) exceeded limit ({} MB)",
+                    rss / (1024 * 1024),
+                    self.config.max_child_rss_bytes / (1024 * 1024)
+                );
+                evicted.push((key, session, reason));
             }
         }
 
-        for (key, client, reason) in to_shutdown {
+        // 4. Shutdown daemon itself if completely idle for TTL with zero active sessions.
+        let idle_for = now.saturating_duration_since(*lock(&self.last_activity));
+        if idle_for >= self.config.idle_ttl && lock(&self.pool).slots.is_empty() {
+            self.logger
+                .info("daemon:watchdog", "daemon idle TTL reached; shutting down");
+            self.request_shutdown();
+        }
+
+        for (key, session, reason) in evicted {
             self.logger.warn(
                 "daemon:watchdog",
                 &format!(
@@ -390,7 +507,7 @@ impl DaemonState {
                     key.language
                 ),
             );
-            client.shutdown().await;
+            retire_sessions([session]);
         }
     }
 
@@ -404,7 +521,7 @@ impl DaemonState {
         let canonical_file = match confine_daemon_file_path(file_path, workspace_root) {
             Err(FastLspError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
                 // The requested file is gone, and a server may still have it open.
-                self.close_deleted_documents().await;
+                self.close_deleted_documents();
                 return Err(FastLspError::Io(err));
             }
             other => other?,
@@ -418,30 +535,27 @@ impl DaemonState {
             )));
         }
 
-        let mut evicted = Vec::new();
-        let session = self.acquire_session(&key, &mut evicted).await;
-        // Evicted servers are shut down even when starting the new one failed.
-        retire_clients(evicted);
-        let AcquiredSession {
-            client,
-            sync,
-            started_at,
-            watched_events,
-        } = session?;
+        let session = self.acquire_session(&key).await?;
+        let client = Arc::clone(&session.client);
 
-        let mut sync = sync.lock().await;
-        client.did_change_watched_files(&watched_events).await?;
-        close_deleted(&client, &mut sync).await?;
+        let mut documents = session.documents.lock().await;
+        client
+            .did_change_watched_files(&session.take_watched_events())
+            .await?;
+        session.close_deleted(&mut documents).await?;
 
-        let pending = sync.diff_file(&canonical_file, key.language)?;
+        // The session may cover several languages, so go by the file itself.
+        let language = Language::from_path(&canonical_file)?;
+        let pending = documents.diff_file(&canonical_file, language)?;
+        for path in documents.excess_documents(&pending) {
+            session.close_document(&mut documents, &path).await?;
+        }
         let push_baseline = client
             .diagnostics_store()
             .lock()
             .map_err(|_| FastLspError::Protocol("diagnostics store lock poisoned".to_string()))?
             .revision();
-        // A file edited after the server started may differ from what it analyzed on load.
-        let edited_since_start = pending.mtime() > started_at;
-        let (uri, saved_text) = match &pending.action {
+        let uri = match &pending.action {
             SyncAction::Open {
                 uri,
                 language_id,
@@ -449,136 +563,177 @@ impl DaemonState {
                 text,
             } => {
                 client.did_open(uri, language_id, *version, text).await?;
-                (uri.clone(), edited_since_start.then(|| text.clone()))
+                uri.clone()
             }
             SyncAction::Change { uri, version, text } => {
                 client.did_change(uri, *version, text).await?;
-                (uri.clone(), Some(text.clone()))
+                uri.clone()
             }
-            SyncAction::Unchanged { uri, .. } => (uri.clone(), None),
+            SyncAction::Unchanged { uri, .. } => uri.clone(),
         };
-        let snapshot = sync.commit(pending, push_baseline);
-        if let Some(text) = saved_text {
+        let snapshot = documents.commit(&pending, push_baseline);
+        if let SyncAction::Change { uri, text, .. } = &pending.action {
             // Synced content always comes from disk. Without the save notification,
             // servers that run a compiler on save would keep reporting its old results.
-            client.did_save(&uri, &text).await?;
+            // Opening a document needs none: those servers run it once on startup anyway.
+            client.did_save(uri, text).await?;
         }
-        drop(sync);
+        drop(documents);
 
-        let content = fs::read_to_string(&canonical_file)?;
         Ok(SyncedDocument {
             client,
+            path: canonical_file,
             uri,
-            content,
+            text: pending.into_text(),
             snapshot,
         })
     }
 
     /// Returns the warm session for `key`, starting one when there is none, its process
-    /// died, or the git branch changed. Replaced clients are appended to `evicted`.
-    async fn acquire_session(
-        &self,
-        key: &WorkspaceKey,
-        evicted: &mut Vec<Arc<LspClient>>,
-    ) -> Result<AcquiredSession> {
-        let mut pool = self.pool.lock().await;
+    /// died, or it can no longer be kept in sync.
+    ///
+    /// Concurrent requests for the same workspace share a single start, while requests for
+    /// other workspaces are never held up by it.
+    async fn acquire_session(&self, key: &WorkspaceKey) -> Result<Arc<WorkspaceSession>> {
+        loop {
+            let slot = {
+                let mut pool = lock(&self.pool);
+                if pool.closed {
+                    return Err(FastLspError::DaemonUnavailable(
+                        "the daemon is shutting down".to_string(),
+                    ));
+                }
+                Arc::clone(pool.slots.entry(key.clone()).or_default())
+            };
 
-        // Never serve results cached by a process that no longer exists.
-        if pool
-            .sessions
+            let was_ready = slot.initialized();
+            let mut started_here = false;
+            let outcome = slot
+                .get_or_init(|| {
+                    started_here = true;
+                    async {
+                        self.start_session(key)
+                            .await
+                            .map(Arc::new)
+                            .map_err(Arc::new)
+                    }
+                })
+                .await;
+            let session = match outcome {
+                Ok(session) => session,
+                Err(err) => {
+                    self.remove_slot(key, &slot);
+                    if was_ready {
+                        // This failure belongs to an earlier request.
+                        continue;
+                    }
+                    return Err(FastLspError::SessionStart(Arc::clone(err)));
+                }
+            };
+
+            // A server that dies right after its start is left to the retry limit of the
+            // request, or a broken one would be started over and over here.
+            if let Some(reason) = was_ready.then(|| session.stale_reason()).flatten() {
+                if self.remove_slot(key, &slot) {
+                    self.logger.warn(
+                        "daemon:session",
+                        &format!(
+                            "restarting language server for {} ({:?}): {reason}",
+                            key.manifest_root.display(),
+                            key.language
+                        ),
+                    );
+                    retire_sessions([Arc::clone(session)]);
+                }
+                continue;
+            }
+
+            let evicted = {
+                let mut pool = lock(&self.pool);
+                if !pool.is_current(key, &slot) {
+                    drop(pool);
+                    // Removed in the meantime. Whoever removes a slot also shuts down its
+                    // session, unless the server was still starting at that point.
+                    if started_here {
+                        retire_sessions([Arc::clone(session)]);
+                    }
+                    continue;
+                }
+                pool.lru
+                    .touch(key.clone(), Instant::now())
+                    .and_then(|key| pool.remove(&key).map(|session| (key, session)))
+            };
+            if let Some((evicted_key, evicted_session)) = evicted {
+                self.logger.info(
+                    "daemon:lru",
+                    &format!(
+                        "evicted LRU workspace {} ({:?})",
+                        evicted_key.manifest_root.display(),
+                        evicted_key.language
+                    ),
+                );
+                retire_sessions([evicted_session]);
+            }
+            return Ok(Arc::clone(session));
+        }
+    }
+
+    /// Removes `slot` from the pool. Returns false if it had already been removed.
+    fn remove_slot(&self, key: &WorkspaceKey, slot: &Arc<SessionSlot>) -> bool {
+        let mut pool = lock(&self.pool);
+        let current = pool.is_current(key, slot);
+        if current {
+            pool.remove(key);
+        }
+        current
+    }
+
+    /// Removes `session` from the pool. Returns false if it had already been removed.
+    fn remove_session(&self, key: &WorkspaceKey, session: &Arc<WorkspaceSession>) -> bool {
+        let mut pool = lock(&self.pool);
+        let current = pool
+            .slots
             .get(key)
-            .is_some_and(|session| !session.client.is_alive())
-        {
-            self.logger.warn(
-                "daemon:lsp",
-                &format!(
-                    "language server for {} ({:?}) exited; starting a new one",
-                    key.manifest_root.display(),
-                    key.language
-                ),
-            );
-            evicted.extend(pool.remove(key));
+            .and_then(|slot| ready_session(slot))
+            .is_some_and(|current| Arc::ptr_eq(current, session));
+        if current {
+            pool.remove(key);
         }
-
-        // Detect `.git/HEAD` branch switch -> invalidate session & re-open cleanly.
-        let branch_switched = pool
-            .sessions
-            .get_mut(key)
-            .and_then(|s| s.git_head.as_mut())
-            .and_then(GitHeadWatcher::check_changed);
-        if let Some(sw) = branch_switched {
-            self.logger.info(
-                "daemon:git",
-                &format!(
-                    "branch switch detected in {}: {} -> {}; recycling server",
-                    key.manifest_root.display(),
-                    sw.previous,
-                    sw.current
-                ),
-            );
-            evicted.extend(pool.remove(key));
-        }
-
-        if !pool.sessions.contains_key(key) {
-            let session = self.start_session(key).await?;
-            pool.sessions.insert(key.clone(), session);
-        }
-        if let Some(evicted_key) = pool.lru.touch(key.clone(), Instant::now()) {
-            self.logger.info(
-                "daemon:lru",
-                &format!(
-                    "evicted LRU workspace {} ({:?})",
-                    evicted_key.manifest_root.display(),
-                    evicted_key.language
-                ),
-            );
-            evicted.extend(pool.remove(&evicted_key));
-        }
-
-        let session = pool.sessions.get_mut(key).ok_or_else(|| {
-            FastLspError::Protocol("workspace session unexpectedly missing".to_string())
-        })?;
-        let watched_events = session
-            .watcher
-            .as_mut()
-            .map(|w| {
-                w.drain_pending()
-                    .into_iter()
-                    .map(|ev| (ev.uri, ev.change_type))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(AcquiredSession {
-            client: Arc::clone(&session.client),
-            sync: Arc::clone(&session.sync),
-            started_at: session.started_at,
-            watched_events,
-        })
+        current
     }
 
     async fn start_session(&self, key: &WorkspaceKey) -> Result<WorkspaceSession> {
-        let global_cfg = load_global_config(&default_global_config_path())?;
-        let repo_cfg = load_repo_config_if_present(&key.manifest_root, &global_cfg)?;
-        let resolved = resolve_server(
-            key.language,
-            &key.manifest_root,
-            &global_cfg,
-            repo_cfg.as_ref(),
-        )?;
+        // Reading configuration and probing for servers block, the latter even runs
+        // `rust-analyzer --version`, so keep them away from the threads serving requests.
+        let (language, root) = (key.language, key.manifest_root.clone());
+        let (resolved, git_head, diagnostics_root) = run_blocking(move || {
+            let global_cfg = load_global_config(&default_global_config_path())?;
+            let repo_cfg = load_repo_config_if_present(&root, &global_cfg)?;
+            let resolved = resolve_server(language, &root, &global_cfg, repo_cfg.as_ref())?;
+            // Servers may load the project around a package, e.g. a whole Cargo workspace.
+            let diagnostics_root = resolve_workspace_root(&root)?;
+            Ok((
+                resolved,
+                GitHeadWatcher::for_workspace(&root),
+                diagnostics_root,
+            ))
+        })
+        .await?;
 
-        let started_at = SystemTime::now();
-        // Servers may load the project around a package, e.g. a whole Cargo workspace.
-        let diagnostics_root = resolve_workspace_root(&key.manifest_root)?;
-        let client = Arc::new(
-            LspClient::spawn_and_initialize(
-                &resolved,
-                &key.manifest_root,
-                &diagnostics_root,
-                key.language,
-                self.logger.clone(),
-            )
-            .await?,
-        );
+        // Watch from the start: files may change while the server is loading them. Setting
+        // up the watcher walks the whole tree on some platforms.
+        let root = key.manifest_root.clone();
+        let watcher = tokio::task::spawn_blocking(move || WorkspaceWatcher::watch(&root).ok());
+        // The server itself has to be started from a long-lived runtime thread, because
+        // Linux ties its life to the thread that spawned it.
+        let client = LspClient::spawn_and_initialize(
+            &resolved,
+            &key.manifest_root,
+            &diagnostics_root,
+            key.language,
+            self.logger.clone(),
+        )
+        .await?;
 
         #[cfg(windows)]
         if let (Some(job), Some(pid)) = (&self.job_object, client.child_pid()) {
@@ -591,36 +746,36 @@ impl DaemonState {
         }
 
         Ok(WorkspaceSession {
-            client,
-            sync: Arc::new(AsyncMutex::new(DocumentSyncState::new())),
-            started_at,
-            watcher: WorkspaceWatcher::watch(&key.manifest_root).ok(),
-            git_head: GitHeadWatcher::for_workspace(&key.manifest_root),
+            client: Arc::new(client),
             preset_id: resolved.preset_id,
+            watcher: watcher.await.unwrap_or_default(),
+            git_head,
+            documents: AsyncMutex::new(DocumentSyncState::with_max_open(
+                self.config.max_open_documents,
+            )),
         })
     }
 
-    /// Closes documents deleted from disk in every live session.
-    async fn close_deleted_documents(&self) {
-        let sessions: Vec<_> = {
-            let pool = self.pool.lock().await;
-            pool.sessions
-                .values()
-                .map(|s| (Arc::clone(&s.client), Arc::clone(&s.sync)))
-                .collect()
-        };
-        for (client, sync) in sessions {
-            if let Err(err) = close_deleted(&client, &mut *sync.lock().await).await {
-                self.logger.warn(
-                    "daemon:sync",
-                    &format!("failed to close deleted documents: {err}"),
-                );
-            }
+    /// Closes documents deleted from disk in every live session. Runs in the background so
+    /// that the caller does not wait for sessions of other workspaces.
+    fn close_deleted_documents(&self) {
+        let sessions = lock(&self.pool).ready();
+        for (_, session) in sessions {
+            let logger = self.logger.clone();
+            tokio::spawn(async move {
+                let mut documents = session.documents.lock().await;
+                if let Err(err) = session.close_deleted(&mut documents).await {
+                    logger.warn(
+                        "daemon:sync",
+                        &format!("failed to close deleted documents: {err}"),
+                    );
+                }
+            });
         }
     }
 
     pub async fn handle_rpc(self: &Arc<Self>, req: IpcRequest) -> IpcResponse {
-        self.record_activity().await;
+        self.record_activity();
         let id = req.id;
 
         let mut outcome = self.dispatch_rpc(&req).await;
@@ -642,7 +797,7 @@ impl DaemonState {
 
     async fn dispatch_rpc(&self, req: &IpcRequest) -> Result<Value> {
         match req.method.as_str() {
-            "daemon/status" => self.rpc_status().await,
+            "daemon/status" => Ok(self.rpc_status()),
             "daemon/shutdown" => {
                 self.logger
                     .info("daemon:rpc", "shutdown requested by client");
@@ -659,53 +814,53 @@ impl DaemonState {
         }
     }
 
-    async fn rpc_status(&self) -> Result<Value> {
-        let mut pool = self.pool.lock().await;
-        let dead = pool.take_dead();
-        retire_clients(dead.into_iter().map(|(_, client)| client).collect());
-        let mut active = Vec::with_capacity(pool.sessions.len());
-        for (key, session) in &pool.sessions {
-            let pid = session.client.child_pid();
-            active.push(ActiveWorkspaceInfo {
-                manifest_root: key.manifest_root.display().to_string(),
-                language: key.language.config_key().to_string(),
-                preset: session.preset_id.clone(),
-                readiness: format!("{:?}", session.client.readiness()).to_lowercase(),
-                pid,
-                rss_bytes: pid.and_then(process_rss_bytes),
-            });
-        }
+    fn rpc_status(&self) -> Value {
+        let (dead, sessions) = {
+            let mut pool = lock(&self.pool);
+            (pool.take_dead(), pool.ready())
+        };
+        retire_sessions(dead.into_iter().map(|(_, session)| session));
+        let active: Vec<ActiveWorkspaceInfo> = sessions
+            .into_iter()
+            .map(|(key, session)| {
+                let pid = session.client.child_pid();
+                ActiveWorkspaceInfo {
+                    manifest_root: key.manifest_root.display().to_string(),
+                    language: key.language.config_key().to_string(),
+                    preset: session.preset_id.clone(),
+                    readiness: format!("{:?}", session.client.readiness()).to_lowercase(),
+                    pid,
+                    rss_bytes: pid.and_then(process_rss_bytes),
+                }
+            })
+            .collect();
 
-        Ok(json!({
+        json!({
             "pid": std::process::id(),
             "rss_bytes": process_rss_bytes(std::process::id()),
             "binary_version": crate::BINARY_VERSION,
             "protocol_version": crate::PROTOCOL_VERSION,
             "uptime_secs": self.started_at.elapsed().as_secs(),
+            "connections_accepted": self.connections_accepted.load(Ordering::Relaxed),
             "ipc_endpoint": ipc_endpoint_display(),
             "log_file": self.logger.log_file_path().map(|p| p.display().to_string()),
             "max_workspaces": self.config.max_workspaces,
             "idle_ttl_secs": self.config.idle_ttl.as_secs(),
             "active_workspaces": active
-        }))
+        })
     }
 
     async fn rpc_check(&self, params: &Value) -> Result<Value> {
-        let file = required_str_param(params, "file")?;
-        let workspace_root = optional_path_param(params, "workspace_root");
         let workspace_wide = params
             .get("workspace_wide")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let path = PathBuf::from(file);
         let SyncedDocument {
             client,
             uri,
             snapshot,
             ..
-        } = self
-            .ensure_synced_file(&path, workspace_root.as_deref())
-            .await?;
+        } = self.sync_requested_file(params).await?;
 
         let target = DiagnosticsTarget {
             uri: &uri,
@@ -730,35 +885,13 @@ impl DaemonState {
     }
 
     async fn rpc_impact(&self, params: &Value) -> Result<Value> {
-        let file = required_str_param(params, "file")?;
-        let workspace_root = optional_path_param(params, "workspace_root");
         let symbol = required_str_param(params, "symbol")?;
-        let line_hint = params
-            .get("line_hint")
-            .or_else(|| params.get("line"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let path = PathBuf::from(file);
+        let mut document = self.sync_requested_file(params).await?;
+        let pos = locate_requested_symbol(params, symbol, &document.take_text()?)?;
 
-        let SyncedDocument {
-            client,
-            uri,
-            content,
-            ..
-        } = self
-            .ensure_synced_file(&path, workspace_root.as_deref())
-            .await?;
-        let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
-            FastLspError::Protocol(format!("symbol '{symbol}' not found in {file}"))
-        })?;
-        let pos = Position {
-            line: located.line,
-            character: located.utf16_col,
-        };
-
-        let refs = client.references(&uri, pos, true).await?;
+        let refs = document.client.references(&document.uri, pos, true).await?;
         Ok(json!({
-            "uri": uri,
+            "uri": document.uri,
             "symbol": symbol,
             "position": pos,
             "references": refs
@@ -766,32 +899,11 @@ impl DaemonState {
     }
 
     async fn rpc_context(&self, params: &Value) -> Result<Value> {
-        let file = required_str_param(params, "file")?;
-        let workspace_root = optional_path_param(params, "workspace_root");
         let symbol = required_str_param(params, "symbol")?;
-        let line_hint = params
-            .get("line_hint")
-            .or_else(|| params.get("line"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let path = PathBuf::from(file);
+        let mut document = self.sync_requested_file(params).await?;
+        let pos = locate_requested_symbol(params, symbol, &document.take_text()?)?;
 
-        let SyncedDocument {
-            client,
-            uri,
-            content,
-            ..
-        } = self
-            .ensure_synced_file(&path, workspace_root.as_deref())
-            .await?;
-        let located = locate_symbol_1based(&content, symbol, line_hint).ok_or_else(|| {
-            FastLspError::Protocol(format!("symbol '{symbol}' not found in {file}"))
-        })?;
-        let pos = Position {
-            line: located.line,
-            character: located.utf16_col,
-        };
-
+        let SyncedDocument { client, uri, .. } = document;
         let hover = null_unless_exited(client.hover(&uri, pos).await)?;
         let definition = null_unless_exited(client.definition(&uri, pos).await)?;
         Ok(json!({
@@ -804,20 +916,47 @@ impl DaemonState {
     }
 
     async fn rpc_outline(&self, params: &Value) -> Result<Value> {
-        let file = required_str_param(params, "file")?;
-        let workspace_root = optional_path_param(params, "workspace_root");
-        let path = PathBuf::from(file);
-
-        let SyncedDocument { client, uri, .. } = self
-            .ensure_synced_file(&path, workspace_root.as_deref())
-            .await?;
+        let SyncedDocument { client, uri, .. } = self.sync_requested_file(params).await?;
         let symbols = client.document_symbol(&uri).await?;
-        let normalized = path_to_uri(&fs::canonicalize(&path)?).unwrap_or(uri);
         Ok(json!({
-            "uri": normalized,
+            "uri": uri,
             "symbols": symbols
         }))
     }
+
+    /// Syncs the file named by the `file` and `workspace_root` parameters.
+    async fn sync_requested_file(&self, params: &Value) -> Result<SyncedDocument> {
+        let file = required_str_param(params, "file")?;
+        let workspace_root = optional_path_param(params, "workspace_root");
+        self.ensure_synced_file(Path::new(file), workspace_root.as_deref())
+            .await
+    }
+}
+
+/// Finds `symbol` in `text`, honoring the optional one-based `line_hint` parameter.
+fn locate_requested_symbol(params: &Value, symbol: &str, text: &str) -> Result<Position> {
+    let line_hint = params
+        .get("line_hint")
+        .or_else(|| params.get("line"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let located = locate_symbol_1based(text, symbol, line_hint).ok_or_else(|| {
+        let file = params["file"].as_str().unwrap_or_default();
+        FastLspError::Protocol(format!("symbol '{symbol}' not found in {file}"))
+    })?;
+    Ok(Position {
+        line: located.line,
+        character: located.utf16_col,
+    })
+}
+
+/// Runs blocking file system or process work on the thread pool meant for it.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| FastLspError::Protocol(format!("background task failed: {err}")))?
 }
 
 /// Treats a failed optional lookup as absent, but reports the death of the server so the
@@ -885,10 +1024,13 @@ fn required_str_param<'a>(params: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| FastLspError::Protocol(format!("missing required parameter '{field}'")))
 }
 
+/// Serves one client. Requests are handled concurrently, and each response is written as
+/// soon as it is ready, so clients have to match responses by request id.
 async fn handle_connection<S>(mut stream: S, state: Arc<DaemonState>)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let guard = Arc::new(ConnectionGuard::new(Arc::clone(&state)));
     let req: HandshakeRequest = match read_frame(&mut stream).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -937,17 +1079,23 @@ where
         return;
     }
 
+    let mut shutdown = state.shutdown_tx.subscribe();
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(AsyncMutex::new(writer));
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTION_REQUESTS));
     loop {
-        match read_frame::<_, IpcRequest>(&mut stream).await {
-            Ok(Some(ipc_req)) => {
-                let response = state.handle_rpc(ipc_req).await;
-                if let Err(err) = write_frame(&mut stream, &response).await {
-                    state
-                        .logger
-                        .warn("daemon:ipc", &format!("response write error: {err}"));
-                    break;
-                }
-            }
+        // Leaves further requests in the pipe while the client has too many in flight.
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            break;
+        };
+        let request = tokio::select! {
+            request = read_frame::<_, IpcRequest>(&mut reader) => request,
+            // Clients may keep idle connections open; closing them makes the clients
+            // reconnect to the next daemon. Responses in flight are still delivered.
+            _ = shutdown.wait_for(|stop| *stop) => break,
+        };
+        let request = match request {
+            Ok(Some(request)) => request,
             Ok(None) => break,
             Err(err) => {
                 state
@@ -955,7 +1103,21 @@ where
                     .warn("daemon:ipc", &format!("request read error: {err}"));
                 break;
             }
-        }
+        };
+
+        let state = Arc::clone(&state);
+        let writer = Arc::clone(&writer);
+        let guard = Arc::clone(&guard);
+        tokio::spawn(async move {
+            let response = state.handle_rpc(request).await;
+            let written = write_frame(&mut *writer.lock().await, &response).await;
+            if let Err(err) = written {
+                state
+                    .logger
+                    .warn("daemon:ipc", &format!("response write error: {err}"));
+            }
+            drop((permit, writer, guard));
+        });
     }
 }
 
@@ -984,7 +1146,7 @@ pub async fn run_foreground_daemon(config: DaemonConfig) -> Result<()> {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    watchdog_state.run_watchdog_tick().await;
+                    watchdog_state.run_watchdog_tick();
                 }
                 _ = watchdog_shutdown.changed() => {
                     if *watchdog_shutdown.borrow() {
@@ -1017,6 +1179,7 @@ pub async fn run_foreground_daemon(config: DaemonConfig) -> Result<()> {
 
     watchdog_handle.abort();
     state.shutdown_all_sessions().await;
+    state.drain_connections(CONNECTION_DRAIN_LIMIT).await;
     logger.info("daemon:stop", "fastlsp daemon exited cleanly");
     serve_result
 }
@@ -1085,163 +1248,6 @@ async fn run_platform_accept_loop(
         }
     }
     Ok(())
-}
-
-/// Sends a single RPC request over IPC to the persistent daemon without invoking
-/// a one-shot in-process fallback on `SandboxFallback`.
-///
-/// Long-lived processes (such as `fastlsp mcp`) use this so they can maintain a
-/// warm single-workspace in-process `DaemonState` if OS sandboxing blocks IPC.
-pub async fn send_daemon_request_ipc_only(
-    method: &str,
-    params: Value,
-    auto_start: bool,
-) -> Result<Value> {
-    match send_over_ipc(method, params.clone()).await {
-        Ok(val) => Ok(val),
-        // Starting another daemon cannot help in either case.
-        Err(err @ (FastLspError::SandboxFallback(_) | FastLspError::ClientOutdated { .. })) => {
-            Err(err)
-        }
-        Err(FastLspError::VersionSkew { .. }) if auto_start => {
-            // Wait briefly for the outdated daemon to finish graceful shutdown, then respawn.
-            sleep(Duration::from_millis(200)).await;
-            ensure_daemon_started().await?;
-            send_over_ipc(method, params).await
-        }
-        Err(_) if auto_start => {
-            ensure_daemon_started().await?;
-            send_over_ipc(method, params).await
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Sends a single RPC request from the thin CLI shim to the persistent daemon.
-///
-/// Automatically handles:
-/// - Lazy background daemon startup with atomic startup lock (when `auto_start` is true).
-/// - Graceful daemon restart and retry when the running daemon is older than this binary.
-/// - Transparent in-process sandbox fallback if IPC returns `EACCES` / `EPERM` / `ERROR_ACCESS_DENIED`.
-pub async fn send_daemon_request(method: &str, params: Value, auto_start: bool) -> Result<Value> {
-    match send_daemon_request_ipc_only(method, params.clone(), auto_start).await {
-        Ok(val) => Ok(val),
-        Err(FastLspError::SandboxFallback(_)) => execute_in_process_fallback(method, params).await,
-        Err(err) => Err(err),
-    }
-}
-
-/// Asks a running daemon to shut down. Returns `false` when none was running and an error
-/// when a newer daemon refused the request.
-pub async fn stop_daemon_if_running() -> Result<bool> {
-    match send_daemon_request("daemon/shutdown", json!({}), false).await {
-        // An older daemon shuts itself down on the failed handshake.
-        Ok(_) | Err(FastLspError::VersionSkew { .. }) => Ok(true),
-        Err(err @ FastLspError::ClientOutdated { .. }) => Err(err),
-        Err(_) => Ok(false),
-    }
-}
-
-/// Queries running daemon status without auto-starting a daemon.
-pub async fn query_daemon_status_if_running() -> Option<Value> {
-    send_over_ipc("daemon/status", json!({})).await.ok()
-}
-
-async fn send_over_ipc(method: &str, params: Value) -> Result<Value> {
-    #[cfg(windows)]
-    let mut stream = crate::ipc::windows::connect_pipe_client().await?;
-    #[cfg(unix)]
-    let mut stream = crate::ipc::unix::connect_unix_client().await?;
-
-    let hs_req = HandshakeRequest::current();
-    write_frame(&mut stream, &hs_req).await?;
-    let hs_resp: HandshakeResponse = read_frame(&mut stream).await?.ok_or_else(|| {
-        FastLspError::Protocol("daemon closed stream during handshake".to_string())
-    })?;
-
-    if hs_resp.action == HandshakeAction::ClientOutdated {
-        return Err(FastLspError::ClientOutdated {
-            daemon_protocol: hs_resp.protocol_version,
-            daemon_version: hs_resp.binary_version,
-            client_protocol: crate::PROTOCOL_VERSION,
-            client_version: crate::BINARY_VERSION.to_string(),
-        });
-    }
-    if !hs_resp.compatible || hs_resp.action == HandshakeAction::RestartRequired {
-        return Err(FastLspError::VersionSkew {
-            daemon_protocol: hs_resp.protocol_version,
-            daemon_version: hs_resp.binary_version,
-            client_protocol: crate::PROTOCOL_VERSION,
-            client_version: crate::BINARY_VERSION.to_string(),
-        });
-    }
-
-    let req = IpcRequest {
-        id: 1,
-        method: method.to_string(),
-        params,
-    };
-    write_frame(&mut stream, &req).await?;
-    let resp: IpcResponse = read_frame(&mut stream).await?.ok_or_else(|| {
-        FastLspError::Protocol("daemon closed stream before response".to_string())
-    })?;
-
-    if let Some(err) = resp.error {
-        return Err(FastLspError::Protocol(format!(
-            "daemon error ({}): {}",
-            err.code, err.message
-        )));
-    }
-
-    Ok(resp.result.unwrap_or(Value::Null))
-}
-
-async fn ensure_daemon_started() -> Result<()> {
-    #[cfg(windows)]
-    let _guard = crate::ipc::windows::StartupMutex::acquire()?;
-    #[cfg(unix)]
-    let _guard = crate::ipc::unix::StartupLock::acquire()?;
-
-    // Re-check after acquiring startup lock in case another process just launched it.
-    match send_over_ipc("daemon/status", json!({})).await {
-        Ok(_) => return Ok(()),
-        Err(err @ FastLspError::ClientOutdated { .. }) => return Err(err),
-        Err(_) => {}
-    }
-
-    let exe = std::env::current_exe()?;
-    #[cfg(windows)]
-    crate::ipc::windows::spawn_detached_daemon(&exe)?;
-    #[cfg(unix)]
-    crate::ipc::unix::spawn_detached_daemon(&exe)?;
-
-    for _ in 0..40 {
-        sleep(Duration::from_millis(50)).await;
-        if send_over_ipc("daemon/status", json!({})).await.is_ok() {
-            return Ok(());
-        }
-    }
-
-    Err(FastLspError::DaemonUnavailable(
-        "timed out waiting for background fastlsp daemon to accept connections".to_string(),
-    ))
-}
-
-async fn execute_in_process_fallback(method: &str, params: Value) -> Result<Value> {
-    let (state, _rx) = DaemonState::new(DaemonConfig::default(), FileLogger::noop());
-    let resp = state
-        .handle_rpc(IpcRequest {
-            id: 1,
-            method: method.to_string(),
-            params,
-        })
-        .await;
-    state.shutdown_all_sessions().await;
-
-    if let Some(err) = resp.error {
-        return Err(FastLspError::Protocol(err.message));
-    }
-    Ok(resp.result.unwrap_or(Value::Null))
 }
 
 #[cfg(test)]

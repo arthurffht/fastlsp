@@ -50,6 +50,9 @@ pub const JSONRPC_ERR_INVALID_REQUEST: i64 = -32600;
 /// Standard JSON-RPC error code: the server does not implement the method.
 pub const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 
+/// Server request announcing that all pulled diagnostics are outdated.
+const DIAGNOSTIC_REFRESH_METHOD: &str = "workspace/diagnostic/refresh";
+
 /// Lifecycle state of an LSP server tracked via `initialize` and `$/progress`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -253,6 +256,46 @@ pub fn default_initialization_options(language: Language) -> Value {
     }
 }
 
+/// Builds the settings tree that `workspace/configuration` requests are answered from.
+///
+/// Rust and Go servers read the content of their settings section as initialization
+/// options, while the options for the other servers already start at the top level.
+pub fn workspace_settings(language: Language) -> Value {
+    let options = default_initialization_options(language);
+    match language {
+        Language::Rust => json!({ "rust-analyzer": options }),
+        Language::Go => json!({ "gopls": options }),
+        Language::Python => {
+            let mut settings = options;
+            settings["pyright"] = json!({});
+            settings["basedpyright"] = json!({ "analysis": settings["python"]["analysis"] });
+            settings
+        }
+        Language::TypeScript | Language::JavaScript => {
+            let mut settings = options;
+            let shared = json!({ "preferences": settings["preferences"] });
+            settings["typescript"] = shared.clone();
+            settings["javascript"] = shared;
+            settings["formattingOptions"] = json!({});
+            settings
+        }
+    }
+}
+
+/// Returns the part of `settings` named by a possibly dotted `section`, such as
+/// `python.analysis`. A missing or empty section stands for all settings, and an unknown
+/// one yields `null` as the protocol requires.
+pub fn configuration_section(settings: &Value, section: Option<&str>) -> Value {
+    let Some(section) = section.filter(|s| !s.is_empty()) else {
+        return settings.clone();
+    };
+    section
+        .split('.')
+        .try_fold(settings, |node, key| node.get(key))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 /// Writes a single Content-Length framed LSP JSON-RPC payload.
 pub async fn write_lsp_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_LSP_FRAME_BYTES {
@@ -327,19 +370,16 @@ type ServerRequestHandler = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 pub fn build_default_server_handlers(language: Language) -> HashMap<String, ServerRequestHandler> {
     let mut map: HashMap<String, ServerRequestHandler> = HashMap::new();
 
-    let init_opts = default_initialization_options(language);
+    let settings = workspace_settings(language);
     map.insert(
         "workspace/configuration".to_string(),
         Arc::new(move |params: &Value| {
-            let count = params
-                .get("items")
-                .and_then(Value::as_array)
-                .map_or(1, Vec::len);
-            let mut results = Vec::with_capacity(count);
-            for _ in 0..count {
-                results.push(init_opts.clone());
-            }
-            Value::Array(results)
+            let items = params.get("items").and_then(Value::as_array);
+            items
+                .into_iter()
+                .flatten()
+                .map(|item| configuration_section(&settings, item["section"].as_str()))
+                .collect()
         }),
     );
 
@@ -357,6 +397,11 @@ pub fn build_default_server_handlers(language: Language) -> HashMap<String, Serv
     );
     map.insert(
         "window/showMessageRequest".to_string(),
+        Arc::new(|_| Value::Null),
+    );
+    // Acknowledged here; `dispatch_incoming_message` invalidates the affected results.
+    map.insert(
+        DIAGNOSTIC_REFRESH_METHOD.to_string(),
         Arc::new(|_| Value::Null),
     );
 
@@ -435,7 +480,9 @@ struct Connection {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
     diagnostics: Arc<Mutex<DiagnosticsStore>>,
     progress: Mutex<ProgressTracker>,
-    /// Bumped on every diagnostics push, progress change, and on process death.
+    /// Number of `workspace/diagnostic/refresh` requests received.
+    diagnostic_refreshes: AtomicU64,
+    /// Bumped on every diagnostics push or refresh, progress change, and on process death.
     activity: watch::Sender<u64>,
     logger: FileLogger,
 }
@@ -532,8 +579,9 @@ impl LspClient {
         language: Language,
         logger: FileLogger,
     ) -> Result<Self> {
-        let mut cmd = Command::new(&server.executable);
-        cmd.args(&server.args)
+        let (program, args) = server.launch_command();
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -589,6 +637,7 @@ impl LspClient {
                 diagnostics_root.to_path_buf(),
             ))),
             progress: Mutex::new(ProgressTracker::new()),
+            diagnostic_refreshes: AtomicU64::new(0),
             activity: watch::Sender::new(0),
             logger: logger.clone(),
         });
@@ -699,8 +748,13 @@ impl LspClient {
         self.initialized_at
     }
 
-    /// Subscribes to a signal raised on every diagnostics push, progress change, and
-    /// on process death.
+    /// Number of times the server declared all pulled diagnostics outdated.
+    pub fn diagnostic_refreshes(&self) -> u64 {
+        self.connection.diagnostic_refreshes.load(Ordering::SeqCst)
+    }
+
+    /// Subscribes to a signal raised on every diagnostics push or refresh, progress change,
+    /// and on process death.
     pub fn subscribe_activity(&self) -> watch::Receiver<u64> {
         self.connection.activity.subscribe()
     }
@@ -752,6 +806,9 @@ impl LspClient {
                     "workspaceFolders": true,
                     "didChangeWatchedFiles": {
                         "dynamicRegistration": true
+                    },
+                    "diagnostics": {
+                        "refreshSupport": true
                     }
                 },
                 "textDocument": {
@@ -943,6 +1000,7 @@ impl LspClient {
     ///
     /// A server that rejects the method is remembered, see `supports_pull_diagnostics`.
     pub async fn pull_diagnostics(&self, uri: &str) -> Result<()> {
+        let refreshes = self.diagnostic_refreshes();
         let prev_id = self
             .connection
             .diagnostics
@@ -979,25 +1037,20 @@ impl LspClient {
             .and_then(Value::as_str)
             .map(ToString::to_string);
 
-        if kind == "unchanged" {
-            if let Ok(mut store) = self.connection.diagnostics.lock() {
-                store.update_pull(canonical, result_id, None);
-            }
-            return Ok(());
-        }
-
-        let items = resp
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| DiagnosticItem::from_lsp_value(canonical.clone(), v))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let items = (kind != "unchanged").then(|| {
+            let items = resp.get("items").and_then(Value::as_array);
+            items
+                .into_iter()
+                .flatten()
+                .filter_map(|v| DiagnosticItem::from_lsp_value(canonical.clone(), v))
+                .collect::<Vec<_>>()
+        });
 
         if let Ok(mut store) = self.connection.diagnostics.lock() {
-            store.update_pull(canonical, result_id, Some(items));
+            // A refresh handled since the request was sent outdates this report, so the
+            // next pull must not refer to it.
+            let result_id = result_id.filter(|_| self.diagnostic_refreshes() == refreshes);
+            store.update_pull(canonical, result_id, items);
         }
         Ok(())
     }
@@ -1126,6 +1179,16 @@ async fn dispatch_incoming_message(
                 "result": result
             });
             let _ = connection.write(&response).await;
+            if method == DIAGNOSTIC_REFRESH_METHOD {
+                if let Ok(mut store) = connection.diagnostics.lock() {
+                    store.invalidate_pull_results();
+                    // Counted under the lock, so a pull stored later notices the refresh.
+                    connection
+                        .diagnostic_refreshes
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                connection.signal_activity();
+            }
         }
         // Response to one of our outgoing requests.
         (None, Some(id_val)) => {
@@ -1336,6 +1399,78 @@ mod tests {
         let cfg_handler = &handlers["workspace/configuration"];
         let resp = cfg_handler(&json!({ "items": [{}, {}] }));
         assert_eq!(resp.as_array().map(Vec::len), Some(2));
+        assert_eq!(cfg_handler(&json!({})), json!([]));
+
+        let refresh = &handlers["workspace/diagnostic/refresh"];
+        assert_eq!(refresh(&Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn configuration_requests_are_answered_per_section() {
+        let ask = |language, sections: &[Value]| {
+            let items: Vec<Value> = sections
+                .iter()
+                .map(|section| json!({ "scopeUri": "file:///repo", "section": section }))
+                .collect();
+            build_default_server_handlers(language)["workspace/configuration"](
+                &json!({ "items": items }),
+            )
+        };
+
+        let python = default_initialization_options(Language::Python);
+        let analysis = &python["python"]["analysis"];
+        assert_eq!(
+            ask(
+                Language::Python,
+                &[
+                    json!("python"),
+                    json!("python.analysis"),
+                    json!("python.analysis.diagnosticMode"),
+                    json!("pyright"),
+                    json!("basedpyright.analysis"),
+                    json!("python.unknown.key"),
+                    json!("editor"),
+                ]
+            ),
+            json!([
+                python["python"],
+                analysis,
+                "openFilesOnly",
+                {},
+                analysis,
+                null,
+                null
+            ])
+        );
+
+        let rust = default_initialization_options(Language::Rust);
+        assert_eq!(
+            ask(
+                Language::Rust,
+                &[json!("rust-analyzer"), json!("rust-analyzer.cargo")]
+            ),
+            json!([rust, rust["cargo"]])
+        );
+        assert_eq!(
+            ask(Language::Go, &[json!("gopls")]),
+            json!([default_initialization_options(Language::Go)])
+        );
+
+        let settings = workspace_settings(Language::TypeScript);
+        let auto_imports = &settings["preferences"]["includePackageJsonAutoImports"];
+        assert_eq!(
+            ask(
+                Language::TypeScript,
+                &[
+                    json!("formattingOptions"),
+                    json!("typescript.preferences.includePackageJsonAutoImports"),
+                    json!("vtsls"),
+                    json!(""),
+                    Value::Null,
+                ]
+            ),
+            json!([{}, auto_imports, settings["vtsls"], settings, settings])
+        );
     }
 
     #[test]

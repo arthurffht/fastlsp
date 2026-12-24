@@ -11,6 +11,10 @@ use crate::lsp::uri::uri_to_path;
 /// Hard output cap to prevent diagnostic floods from bloating agent context.
 pub const MAX_DIAGNOSTICS_CAP: usize = 20;
 
+/// Maximum number of files outside the workspace whose diagnostics are kept. Servers report
+/// on standard library and dependency sources too, which only explicit queries can return.
+pub const MAX_EXTERNAL_FILES: usize = 64;
+
 /// LSP diagnostic severity ordered from highest to lowest priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,6 +110,10 @@ struct UriDiagnosticsEntry {
     push_revision: u64,
     /// Document version declared by the latest `publishDiagnostics`, if any.
     push_version: Option<i64>,
+    /// The file lies outside the workspace root.
+    external: bool,
+    /// Value of the update counter when this entry last changed.
+    updated: u64,
 }
 
 /// Hybrid diagnostics store supporting both push (`publishDiagnostics`) and
@@ -119,6 +127,8 @@ pub struct DiagnosticsStore {
     by_uri: HashMap<String, UriDiagnosticsEntry>,
     workspace_root: Option<PathBuf>,
     revision: u64,
+    updates: u64,
+    external_count: usize,
 }
 
 impl DiagnosticsStore {
@@ -138,10 +148,47 @@ impl DiagnosticsStore {
     /// notification, recording its optional document `version`.
     pub fn update_push(&mut self, uri: String, version: Option<i64>, items: Vec<DiagnosticItem>) {
         self.revision += 1;
-        let entry = self.by_uri.entry(uri).or_default();
+        let revision = self.revision;
+        let entry = self.entry(uri);
         entry.push_items = items;
-        entry.push_revision = self.revision;
+        entry.push_revision = revision;
         entry.push_version = version;
+    }
+
+    /// Returns the entry for `uri`, creating it if needed. A new file outside the workspace
+    /// replaces the external one that was not updated for the longest time once
+    /// `MAX_EXTERNAL_FILES` are stored. Files of the workspace are never dropped.
+    fn entry(&mut self, uri: String) -> &mut UriDiagnosticsEntry {
+        self.updates += 1;
+        if !self.by_uri.contains_key(&uri) {
+            let external = !self.is_workspace_uri(&uri);
+            if external {
+                if self.external_count >= MAX_EXTERNAL_FILES {
+                    self.drop_oldest_external();
+                }
+                self.external_count += 1;
+            }
+            let entry = UriDiagnosticsEntry {
+                external,
+                ..UriDiagnosticsEntry::default()
+            };
+            self.by_uri.insert(uri.clone(), entry);
+        }
+        let entry = self.by_uri.entry(uri).or_default();
+        entry.updated = self.updates;
+        entry
+    }
+
+    fn drop_oldest_external(&mut self) {
+        let oldest = self
+            .by_uri
+            .iter()
+            .filter(|(_, entry)| entry.external)
+            .min_by_key(|(_, entry)| entry.updated)
+            .map(|(uri, _)| uri.clone());
+        if let Some(uri) = oldest {
+            self.clear_uri(&uri);
+        }
     }
 
     /// Updates pulled diagnostics for `uri` from an LSP 3.17 `textDocument/diagnostic`
@@ -155,7 +202,7 @@ impl DiagnosticsStore {
         result_id: Option<String>,
         items: Option<Vec<DiagnosticItem>>,
     ) {
-        let entry = self.by_uri.entry(uri).or_default();
+        let entry = self.entry(uri);
         if let Some(id) = result_id {
             entry.pull_result_id = Some(id);
         }
@@ -168,6 +215,14 @@ impl DiagnosticsStore {
     pub fn discard_pull(&mut self, uri: &str) {
         if let Some(entry) = self.by_uri.get_mut(uri) {
             entry.pull_items.clear();
+            entry.pull_result_id = None;
+        }
+    }
+
+    /// Forgets the result identifiers of all pulled diagnostics after the server announced
+    /// that its earlier reports are outdated, so that the next pulls return full reports.
+    pub fn invalidate_pull_results(&mut self) {
+        for entry in self.by_uri.values_mut() {
             entry.pull_result_id = None;
         }
     }
@@ -213,7 +268,9 @@ impl DiagnosticsStore {
 
     /// Removes all stored diagnostics for `uri`.
     pub fn clear_uri(&mut self, uri: &str) {
-        self.by_uri.remove(uri);
+        if self.by_uri.remove(uri).is_some_and(|entry| entry.external) {
+            self.external_count -= 1;
+        }
     }
 
     /// Returns prioritized diagnostics capped at `limit` (default `MAX_DIAGNOSTICS_CAP`).
@@ -229,9 +286,9 @@ impl DiagnosticsStore {
         let mut all: Vec<&DiagnosticItem> = self
             .by_uri
             .iter()
-            .filter(|(uri, _)| match target_uri {
+            .filter(|(uri, entry)| match target_uri {
                 Some(target) => target == uri.as_str(),
-                None => self.is_workspace_uri(uri),
+                None => !entry.external,
             })
             .flat_map(|(_, entry)| entry.push_items.iter().chain(&entry.pull_items))
             .filter(|item| seen.insert(*item))
@@ -396,6 +453,51 @@ mod tests {
     }
 
     #[test]
+    fn external_files_are_capped_without_losing_workspace_files() {
+        let (root, prefix) = if cfg!(windows) {
+            (r"C:\repo", "file:///C:")
+        } else {
+            ("/repo", "file://")
+        };
+        let mut store = DiagnosticsStore::with_workspace_root(PathBuf::from(root));
+        let push = |store: &mut DiagnosticsStore, uri: &str| {
+            let item = mk_diag(uri, 0, DiagnosticSeverity::Hint, uri);
+            store.update_push(uri.to_string(), None, vec![item]);
+        };
+        let external = |i: usize| format!("{prefix}/rust/lib{i}.rs");
+        for i in 0..MAX_EXTERNAL_FILES {
+            push(&mut store, &external(i));
+        }
+        for i in 0..MAX_EXTERNAL_FILES * 2 {
+            push(&mut store, &format!("{prefix}/repo/src/m{i}.rs"));
+        }
+
+        // The oldest external file was just updated, so the second oldest has to go.
+        push(&mut store, &external(0));
+        store.update_pull(external(MAX_EXTERNAL_FILES), None, Some(Vec::new()));
+        assert!(store.has_push(&external(0)));
+        assert!(!store.has_push(&external(1)));
+        assert!(store.has_push(&external(2)));
+
+        for i in 0..MAX_EXTERNAL_FILES * 10 {
+            push(&mut store, &external(1_000 + i));
+        }
+        let stored = |external| {
+            store
+                .by_uri
+                .values()
+                .filter(move |e| e.external == external)
+        };
+        assert_eq!(stored(true).count(), MAX_EXTERNAL_FILES);
+        assert_eq!(store.external_count, MAX_EXTERNAL_FILES);
+        assert_eq!(stored(false).count(), MAX_EXTERNAL_FILES * 2);
+        assert_eq!(
+            store.query(None, MAX_DIAGNOSTICS_CAP).total_count,
+            MAX_EXTERNAL_FILES * 2
+        );
+    }
+
+    #[test]
     fn empty_pull_keeps_pushed_items_and_merge_deduplicates() {
         const URI: &str = "file:///a.rs";
         let shared = mk_diag(URI, 1, DiagnosticSeverity::Error, "shared");
@@ -469,5 +571,10 @@ mod tests {
         assert_eq!(store.previous_result_id("file:///x.ts"), Some("r2"));
         let summary = store.query(Some("file:///x.ts"), MAX_DIAGNOSTICS_CAP);
         assert_eq!(summary.total_count, 1);
+
+        // Invalidation asks for a full report but keeps showing the old one until then.
+        store.invalidate_pull_results();
+        assert_eq!(store.previous_result_id("file:///x.ts"), None);
+        assert!(store.has_pull_items("file:///x.ts"));
     }
 }

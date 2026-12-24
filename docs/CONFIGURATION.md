@@ -72,7 +72,7 @@ The hook prints a compact `[fastlsp]` block when the file has errors. It prints 
 | Rust | `rust-analyzer` | `Cargo.toml` |
 | Go | `gopls` | `go.mod` |
 
-fastlsp looks in the project's `.venv` or `venv` (Python) and `node_modules/.bin` (TypeScript, JavaScript) first, then on `PATH`. Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. A server is restarted when the git branch changes or its process exits.
+fastlsp looks in the project's `.venv` or `venv` (Python) and `node_modules/.bin` (TypeScript, JavaScript) first, then on `PATH`. Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits.
 
 ### Global configuration
 
@@ -98,7 +98,7 @@ A `fastlsp.toml` next to the project manifest can select a built-in server:
 preset = "basedpyright"
 ```
 
-It can also set `binary` to an absolute path, but only one listed in your global `allowlisted_binaries`. Anything else is rejected. [SECURITY.md](SECURITY.md#repository-configuration) explains why.
+It can also set `binary` to an absolute path, but only one listed in your global `allowlisted_binaries`. Anything else is rejected. A binary named like a built-in server is started with that server's default arguments. [SECURITY.md](SECURITY.md#repository-configuration) explains why.
 
 ## Daemon
 
@@ -118,6 +118,9 @@ These limits are built in:
 | Limit | Value |
 | --- | --- |
 | Warm workspaces | 3, least recently used is evicted |
+| Open documents per language server | 128, least recently used is closed |
+| Diagnostics for files outside the workspace | 64 files |
+| Symbols listed by `outline` | 200, innermost are omitted first |
 | Idle shutdown | 15 minutes |
 | Memory per language server process | 2 GiB, then the server is stopped |
 
@@ -140,7 +143,7 @@ fastlsp stats --reset              # delete all recorded calls and baselines
 fastlsp ui --port 4747 --no-open   # port 0 picks a free port
 ```
 
-The ledger keeps running totals and the last 50 calls.
+The ledger keeps running totals and the last 50 calls. New calls are first appended to `stats.json.pending` next to it and merged into the ledger from time to time, so read the numbers with `fastlsp stats --json` instead of opening the file.
 
 - **Client** comes from the `clientInfo.name` any MCP client sends on `initialize`, or from environment variables and parent processes. Known aliases normalize cleanly (for example Grok Build, Claude Code, and Codex), while any other MCP client name is preserved verbatim. Set `FASTLSP_CLIENT` to choose the label yourself.
 - **Tokens saved** covers `outline` and `context` only. It is the size of the file minus the size of the output, divided by 4. A call that returns more than the file counts as zero.
