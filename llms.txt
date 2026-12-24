@@ -1,6 +1,6 @@
 # fastlsp
 
-> Persistent polyglot LSP daemon and MCP server for coding agents. One static Rust binary under 2 MiB exposing four compiler-accurate semantic tools (~268 schema tokens) over standard stdio MCP for Rust, TypeScript/JavaScript, Python, and Go using the language servers already installed on the machine.
+> Persistent polyglot LSP daemon and MCP server for coding agents. One static Rust binary (~1.8 MiB) exposing four compiler-accurate semantic tools (~268 schema tokens) over standard stdio MCP for Rust, TypeScript/JavaScript, Python, and Go using the language servers already installed on the machine.
 
 ## Install
 
@@ -37,13 +37,19 @@ fastlsp ui                   # open the local savings and latency dashboard (127
 - `context`: Hover type signature, documentation, and definition for a symbol via LSP. Parameters: `file` (string, required), `symbol` (string, required), `line_hint` (integer, optional).
 - `outline`: Compact document symbols and line ranges for a file via LSP. Parameters: `file` (string, required).
 
+## Whole-task benchmark results (v0.4.0, 10-cycle agent loop)
+
+- `fastapi` (`pyright`, 10 cycles `check` + `outline` + `impact`): `88.70s -> 1.41s` warm (**63.1x** faster; **23.4x** including 2.38s one-time cold start), `2,082,415 -> 50,958` tokens (**97.6%** reduction).
+- `zod` (`tsc --noEmit`, 10 cycles `check` + `outline` + `impact`): `107.44s -> 3.33s` warm (**32.3x** faster; **26.1x** including 0.78s one-time cold start), `1,018,465 -> 94,971` tokens (**90.7%** reduction).
+
 ## Docs and benchmarks
 
 - [Repository](https://github.com/arthurffht/fastlsp): Source code, issue tracker, and releases
-- [README](https://github.com/arthurffht/fastlsp/blob/main/README.md): Overview, quick start, and architecture
-- [Benchmark results](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md): Latency and token benchmarks, hardware, and pinned commits
-- [Linux/macOS benchmark script](https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.sh): Reproduce benchmarks locally on Unix
-- [Windows benchmark script](https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.ps1): Reproduce benchmarks locally on PowerShell
+- [README](https://github.com/arthurffht/fastlsp/blob/main/README.md): Overview, quick start, and trade-offs
+- [Benchmark results](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md): Whole-task & single-call latency, token savings, hardware, and pinned commits
+- [Whole-task benchmark (Unix)](https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.sh): Reproduce the 10-cycle agent loop on macOS/Linux
+- [Whole-task benchmark (Windows)](https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.ps1): Reproduce the 10-cycle agent loop on PowerShell
 - [Configuration guide](https://github.com/arthurffht/fastlsp/blob/main/docs/CONFIGURATION.md): Client configs (JSON/TOML), overrides, and daemon settings
-- [Security](https://github.com/arthurffht/fastlsp/blob/main/docs/SECURITY.md): Local-only execution model, checksums, and telemetry policy
-- [Release v0.3.0](https://github.com/arthurffht/fastlsp/releases/tag/v0.3.0): Prebuilt binaries and `SHA256SUMS.txt`
+- [Security Policy](https://github.com/arthurffht/fastlsp/blob/main/SECURITY.md): Supported versions, private vulnerability reporting, and security boundaries
+- [Threat Model](https://github.com/arthurffht/fastlsp/blob/main/docs/SECURITY.md): Local-only execution model, IPC isolation, and workspace confinement
+- [Release v0.4.0](https://github.com/arthurffht/fastlsp/releases/tag/v0.4.0): Prebuilt binaries and `SHA256SUMS.txt`

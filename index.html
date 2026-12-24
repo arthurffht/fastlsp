@@ -208,13 +208,13 @@ footer nav { margin: 0; }
 <body>
 <div class="wrap">
   <header class="top">
-    <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.3.0</span></a>
+    <a class="brand" href="./"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/><path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/><rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/></svg>fastlsp <span class="pill">v0.4.0</span></a>
     <nav aria-label="Main">
       <a href="#benchmarks">Benchmarks</a>
       <a href="#dashboard">Dashboard</a>
       <a href="#install">Install</a>
       <a href="https://github.com/arthurffht/fastlsp">GitHub</a>
-      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.3.0">Release v0.3.0</a>
+      <a href="https://github.com/arthurffht/fastlsp/releases/tag/v0.4.0">Release v0.4.0</a>
     </nav>
   </header>
 
@@ -224,7 +224,7 @@ footer nav { margin: 0; }
       <p class="lede">fastlsp is a persistent polyglot LSP daemon and MCP server. One static Rust binary under 2&nbsp;MiB, 4&nbsp;semantic tools, ~268 schema tokens.</p>
       <div class="cta">
         <a class="btn main" href="https://github.com/arthurffht/fastlsp">View on GitHub</a>
-        <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.3.0">Download v0.3.0</a>
+        <a class="btn" href="https://github.com/arthurffht/fastlsp/releases/tag/v0.4.0">Download v0.4.0</a>
       </div>
 
       <div class="panel race" id="race" role="region" aria-label="Live benchmark race">
@@ -250,10 +250,10 @@ footer nav { margin: 0; }
     </div>
 
     <section id="recording">
-      <h2>Real terminal recording — zero simulation</h2>
-      <p>Unedited 12-second silent capture on Linux x86_64 running real <code>pyright</code> (8.744s) side-by-side against warm <code>fastlsp check</code> (0.004s) on <code>fastapi/applications.py</code>.</p>
-      <video autoplay loop muted playsinline controls preload="metadata" style="width:100%;border-radius:10px;border:1px solid #30363d;background:#0e1116;display:block;"><source src="real-terminal-bench.mp4" type="video/mp4"></video>
-      <p class="verify">Reproduce locally: <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.sh"><code>bench/reproduce.sh</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/reproduce.ps1"><code>bench/reproduce.ps1</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md"><code>bench/RESULTS.md</code></a></p>
+      <h2>Real live execution — side by side</h2>
+      <p>13-second silent recording from real execution on <code>fastapi/fastapi</code> (<code>7cc661e</code>): <code>pyright</code> takes <strong>8.93 s</strong> while warm <code>fastlsp</code> finishes <code>check</code> (<strong>4.8 ms</strong>), <code>outline</code> (<strong>10.8 ms</strong>), and <code>impact</code> (<strong>83.5 ms</strong>) in <strong>99 ms</strong> combined.</p>
+      <video autoplay loop muted playsinline controls preload="metadata" poster="video-poster-v040.png" style="width:100%;border-radius:10px;border:1px solid #30363d;background:#0e1116;display:block;"><source src="real-demo-v040-16x9.mp4" type="video/mp4"></video>
+      <p class="verify">Reproduce locally: <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.sh"><code>bench/whole_task.sh</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.ps1"><code>bench/whole_task.ps1</code></a> &middot; <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md"><code>bench/RESULTS.md</code></a></p>
     </section>
 
     <section id="install">
@@ -270,11 +270,11 @@ footer nav { margin: 0; }
         </div>
         <div role="tabpanel" id="p-unix" aria-labelledby="t-unix">
           <div class="cmd"><pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">macOS and Linux, x86_64 and ARM64, with SHA-256 verification. Then run <code>fastlsp doctor</code>. <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
+          <p class="hint">macOS and Linux, x86_64 and ARM64, with SHA-256 verification. Then run <code>fastlsp doctor</code>. <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.4.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
         </div>
         <div role="tabpanel" id="p-win" aria-labelledby="t-win">
           <div class="cmd"><pre tabindex="0"><code>irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">PowerShell for Windows x64 and ARM64 with SHA-256 verification. Direct downloads: <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/fastlsp-v0.3.0-x86_64-pc-windows-msvc.zip">x64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/fastlsp-v0.3.0-aarch64-pc-windows-msvc.zip">ARM64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.3.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
+          <p class="hint">PowerShell for Windows x64 and ARM64 with SHA-256 verification. Direct downloads: <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.4.0/fastlsp-v0.4.0-x86_64-pc-windows-msvc.zip">x64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.4.0/fastlsp-v0.4.0-aarch64-pc-windows-msvc.zip">ARM64 zip</a>, <a href="https://github.com/arthurffht/fastlsp/releases/download/v0.4.0/SHA256SUMS.txt">SHA-256 checksums</a>.</p>
         </div>
         <div role="tabpanel" id="p-brew" aria-labelledby="t-brew">
           <div class="cmd"><pre tabindex="0"><code>brew install arthurffht/tap/fastlsp</code></pre><button class="copy" type="button" hidden>Copy</button></div>
@@ -285,8 +285,8 @@ footer nav { margin: 0; }
           <p class="hint">Paste into any coding agent, or point it at <a href="llms.txt">llms.txt</a> for setup and tool schemas.</p>
         </div>
         <div role="tabpanel" id="p-cargo" aria-labelledby="t-cargo">
-          <div class="cmd"><pre tabindex="0"><code>cargo install --git https://github.com/arthurffht/fastlsp --tag v0.3.0 --locked</code></pre><button class="copy" type="button" hidden>Copy</button></div>
-          <p class="hint">Builds the tagged v0.3.0 release from source.</p>
+          <div class="cmd"><pre tabindex="0"><code>cargo install --git https://github.com/arthurffht/fastlsp --tag v0.4.0 --locked</code></pre><button class="copy" type="button" hidden>Copy</button></div>
+          <p class="hint">Builds the tagged v0.4.0 release from source.</p>
         </div>
       </div>
     </section>
@@ -307,7 +307,25 @@ footer nav { margin: 0; }
 
     <section id="benchmarks">
       <h2>Measured on real repositories</h2>
-      <p>The checker CLI against a warm <code>fastlsp check</code>, and raw text against <code>outline</code> and <code>impact</code>.</p>
+      <p><strong>Whole-task 10-cycle agent loop</strong> (<code>check</code> + <code>outline</code> + <code>impact</code> vs. CLI checker + full file read + <code>git grep</code>), measured with <code>fastlsp 0.4.0</code> via <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.sh"><code>bench/whole_task.sh</code></a>:</p>
+      <div class="panel scroll" tabindex="0" role="region" aria-label="Whole-task 10-cycle benchmark results" style="margin-bottom:24px;">
+        <table>
+          <thead><tr>
+            <th scope="col"><span class="muted">10-Cycle Agent Loop</span></th>
+            <th scope="col">fastapi<small>Python · pyright</small></th>
+            <th scope="col">zod<small>TypeScript · tsc --noEmit</small></th>
+          </tr></thead>
+          <tbody>
+            <tr><th scope="row">Baseline 10 cycles (CLI + read + grep)</th><td>88.70 s</td><td>107.44 s</td></tr>
+            <tr class="ours"><th scope="row">Warm fastlsp 10 cycles</th><td>1.41 s</td><td>3.33 s</td></tr>
+            <tr><th scope="row">One-time LSP cold warmup</th><td>2.38 s</td><td>0.78 s</td></tr>
+            <tr class="ours"><th scope="row">Whole-task speedup (warm / incl. cold)</th><td>63.1x / 23.4x</td><td>32.3x / 26.1x</td></tr>
+            <tr><th scope="row">Context tokens (10 cycles)</th><td>2,082,415 &rarr; 50,958</td><td>1,018,465 &rarr; 94,971</td></tr>
+            <tr class="ours"><th scope="row">Whole-task token reduction</th><td>97.6%</td><td>90.7%</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Single-call latency and token footprint across Rust, Python, and TypeScript:</p>
       <div class="panel scroll" tabindex="0" role="region" aria-label="Benchmark results">
         <table>
           <thead><tr>
