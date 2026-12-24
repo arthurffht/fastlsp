@@ -147,6 +147,16 @@ impl Workspace {
             .filter(|line| *line == method)
             .count()
     }
+
+    /// Asserts how often `method` was received, after waiting for the server to get there.
+    ///
+    /// Needed for notifications that no later response depends on: the daemon does not wait
+    /// until the server has read them.
+    #[track_caller]
+    pub fn expect_notified(&self, method: &str, times: usize) {
+        wait_until(method, || self.count(method) >= times);
+        assert_eq!(self.count(method), times, "{method}");
+    }
 }
 
 /// In-process daemon, which allows shorter limits than the installed binary.

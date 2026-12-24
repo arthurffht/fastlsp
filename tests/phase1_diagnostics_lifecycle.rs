@@ -130,7 +130,7 @@ fn check_awaits_delayed_push_for_the_edited_version() {
     );
 
     // The edit was read from disk, so the server is also told that it was saved.
-    assert_eq!(workspace.count("textDocument/didSave"), 1);
+    workspace.expect_notified("textDocument/didSave", 1);
     // Without another edit there is nothing to send again.
     assert_eq!(messages(&daemon.check(&file)), ["version 2"]);
     assert_eq!(workspace.count("textDocument/didChange"), 1);
@@ -202,7 +202,7 @@ fn deleted_document_is_closed_and_cleared() {
         messages(&daemon.check_workspace(&main)),
         ["main.ts from server 1"]
     );
-    assert_eq!(workspace.count("textDocument/didClose"), 1);
+    workspace.expect_notified("textDocument/didClose", 1);
 
     // A recreated file is opened from scratch.
     workspace.write("extra.ts", "export const b = 2;\n");

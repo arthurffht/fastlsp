@@ -259,7 +259,7 @@ fn opening_a_document_is_not_reported_as_a_save() {
     workspace.write("extra.ts", "export const edited = 2;\n");
     daemon.check(&extra);
     assert_eq!(workspace.count("textDocument/didChange"), 1);
-    assert_eq!(workspace.count("textDocument/didSave"), 1);
+    workspace.expect_notified("textDocument/didSave", 1);
 }
 
 // --- Server requests ---------------------------------------------------------
