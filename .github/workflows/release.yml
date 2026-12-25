@@ -47,7 +47,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install musl cross toolchain (Linux)
         if: runner.os == 'Linux'
@@ -86,7 +86,7 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip" -Force
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fastlsp-${{ matrix.target }}
           path: fastlsp-${{ github.ref_name }}-${{ matrix.target }}${{ matrix.ext }}
@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -107,7 +107,7 @@ jobs:
         run: LC_ALL=C sha256sum fastlsp-* > SHA256SUMS.txt
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: "dist/fastlsp-*"
 
