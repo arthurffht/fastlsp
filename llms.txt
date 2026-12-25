@@ -4,7 +4,7 @@
 
 ## Install
 
-- Cargo: `cargo install --git https://github.com/capysys/fastlsp` (not on crates.io yet)
+- Cargo: `cargo install fastlsp` ([crates.io](https://crates.io/crates/fastlsp))
 - Homebrew: `brew install capysys/tap/fastlsp`
 - macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/capysys/fastlsp/main/install.sh | sh`
 - Windows (PowerShell): `irm https://raw.githubusercontent.com/capysys/fastlsp/main/install.ps1 | iex`

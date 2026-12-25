@@ -301,7 +301,7 @@ footer { border-top: 1px solid var(--line); }
     <p class="lede">fastlsp is one Rust binary that keeps your language servers running between calls. AI coding agents and editors ask it for diagnostics, references and types over MCP or the command line. The project loads on the first call, and later calls reuse it.</p>
     <div class="install">
       <div class="cmd">
-        <code id="cargo"><span>cargo install <span class="nb">--git</span></span> <span>https://github.com/capysys/fastlsp</span></code>
+        <code id="cargo"><span>cargo install</span> <span>fastlsp</span></code>
         <button type="button" data-copy="cargo">Copy</button>
       </div>
       <div class="after">
@@ -507,11 +507,11 @@ fastlsp outline src/router.ts</pre>
 <section class="ref" id="install">
   <div class="wrap">
     <h2>Install</h2>
-    <p>fastlsp is not on crates.io yet, so Cargo installs it from the repository. The scripts and Homebrew install the latest GitHub release.</p>
+    <p><code>cargo install fastlsp</code> installs the crate published on <a href="https://crates.io/crates/fastlsp">crates.io</a>. The scripts and Homebrew install the latest GitHub release.</p>
     <div class="ways">
       <div class="way">
         <h3>Cargo<small>From source, Rust 1.85 or newer</small></h3>
-        <pre id="i1">cargo install <span class="nb">--git</span> https://github.com/capysys/fastlsp</pre>
+        <pre id="i1">cargo install fastlsp</pre>
         <button type="button" data-copy="i1" aria-label="Copy the Cargo command">Copy</button>
       </div>
       <div class="way">
