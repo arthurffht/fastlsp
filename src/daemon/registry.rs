@@ -18,6 +18,8 @@ pub struct ServerPreset {
     pub binary_name: &'static str,
     pub default_args: &'static [&'static str],
     pub languages: &'static [Language],
+    /// Command that installs this server.
+    pub install_hint: &'static str,
 }
 
 impl ServerPreset {
@@ -33,38 +35,54 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         binary_name: "vtsls",
         default_args: &["--stdio"],
         languages: &[Language::TypeScript, Language::JavaScript],
+        install_hint: "npm install -g @vtsls/language-server",
     },
     ServerPreset {
         id: "typescript-language-server",
         binary_name: "typescript-language-server",
         default_args: &["--stdio"],
         languages: &[Language::TypeScript, Language::JavaScript],
+        install_hint: "npm install -g typescript-language-server typescript",
     },
     ServerPreset {
         id: "basedpyright",
         binary_name: "basedpyright-langserver",
         default_args: &["--stdio"],
         languages: &[Language::Python],
+        install_hint: "npm install -g basedpyright",
     },
     ServerPreset {
         id: "pyright",
         binary_name: "pyright-langserver",
         default_args: &["--stdio"],
         languages: &[Language::Python],
+        install_hint: "npm install -g pyright",
     },
     ServerPreset {
         id: "rust-analyzer",
         binary_name: "rust-analyzer",
         default_args: &[],
         languages: &[Language::Rust],
+        install_hint: "rustup component add rust-analyzer",
     },
     ServerPreset {
         id: "gopls",
         binary_name: "gopls",
         default_args: &["serve"],
         languages: &[Language::Go],
+        install_hint: "go install golang.org/x/tools/gopls@latest",
     },
 ];
+
+/// Returns the server to suggest to users who have none for `language`.
+fn suggested_preset(language: Language) -> Option<&'static ServerPreset> {
+    preset_by_id(match language {
+        Language::TypeScript | Language::JavaScript => "typescript-language-server",
+        Language::Python => "pyright",
+        Language::Rust => "rust-analyzer",
+        Language::Go => "gopls",
+    })
+}
 
 /// Looks up a trusted built-in preset by identifier.
 pub fn preset_by_id(id: &str) -> Option<&'static ServerPreset> {
@@ -621,6 +639,7 @@ pub fn resolve_server(
                     None => Err(FastLspError::ServerNotFound {
                         language: lang_key.to_string(),
                         tried: vec![preset.binary_name.to_string()],
+                        install_hint: preset.install_hint.to_string(),
                     }),
                 };
             }
@@ -655,6 +674,10 @@ pub fn resolve_server(
             .iter()
             .map(|preset| preset.binary_name.to_string())
             .collect(),
+        install_hint: preferred
+            .copied()
+            .or_else(|| suggested_preset(language))
+            .map_or_else(String::new, |preset| preset.install_hint.to_string()),
     })
 }
 
@@ -780,6 +803,9 @@ pub struct ServerDetection {
     pub installed: bool,
     pub resolved_path: Option<PathBuf>,
     pub source: Option<ResolutionSource>,
+    /// Command that installs the server if it is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_hint: Option<String>,
 }
 
 /// Looks for all built-in presets the way the daemon does for files in `dir`: in the
@@ -803,6 +829,7 @@ pub fn detect_installed_servers(dir: Option<&Path>) -> Vec<ServerDetection> {
                     .map(|l| l.display_name().to_string())
                     .collect(),
                 installed: found.is_some(),
+                install_hint: found.is_none().then(|| preset.install_hint.to_string()),
                 source: found.as_ref().map(|(_, source)| *source),
                 resolved_path: found.map(|(exe, _)| exe),
             }
@@ -1093,7 +1120,9 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
         install(&tmp.path().join(".venv").join("bin"), "pyright-langserver");
         fs::create_dir_all(repo.join(".git")).unwrap();
         let find = || resolve_in(Language::Python, &package, &SearchPath::default());
-        assert!(matches!(find(), Err(FastLspError::ServerNotFound { .. })));
+        let err = find().unwrap_err();
+        assert!(matches!(err, FastLspError::ServerNotFound { .. }));
+        assert!(err.to_string().contains("; install one with: "), "{err}");
 
         let shared = install(&repo.join(".venv").join("bin"), "pyright-langserver");
         assert_eq!(find().unwrap().executable, shared);

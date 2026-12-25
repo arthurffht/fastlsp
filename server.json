@@ -4,26 +4,28 @@
   "title": "fastlsp",
   "description": "Persistent, sub-50ms polyglot LSP daemon and MCP server for coding agents.",
   "version": "0.7.0",
+  "websiteUrl": "https://github.com/arthurffht/fastlsp#install",
   "repository": {
     "source": "github",
     "url": "https://github.com/arthurffht/fastlsp"
   },
-  "packages": [
-    {
-      "registryType": "cargo",
-      "identifier": "fastlsp",
-      "version": "0.7.0",
-      "transport": {
-        "type": "stdio"
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "distribution": {
+        "status": "No registry package yet. The crate is not published on crates.io.",
+        "binaries": "https://github.com/arthurffht/fastlsp/releases",
+        "homebrew": "arthurffht/tap/fastlsp",
+        "installScripts": {
+          "unix": "https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh",
+          "windows": "https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1"
+        },
+        "source": "cargo install --git https://github.com/arthurffht/fastlsp"
       },
-      "packageArguments": [
-        {
-          "type": "positional",
-          "value": "mcp",
-          "isFixed": true,
-          "description": "Start the fastlsp MCP JSON-RPC 2.0 stdio server."
-        }
-      ]
+      "run": {
+        "transport": "stdio",
+        "command": "fastlsp",
+        "args": ["mcp"]
+      }
     }
-  ]
+  }
 }

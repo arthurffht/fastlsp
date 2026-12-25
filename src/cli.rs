@@ -21,12 +21,12 @@ use crate::install::{
     run_install_full, ClientTarget, InstallOptions, PrintConfigFormat,
 };
 use crate::ipc::ipc_endpoint_display;
-use crate::lsp::uri::strip_windows_verbatim_prefix;
+use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
 use crate::mcp::stdio::run_mcp_stdio;
 use crate::stats::{
     format_stats_table, load_default_ledger, record_tool_invocation, reset_default_ledger,
 };
-use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
+use crate::tools::check::{execute_check_on, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::hook::execute_hook;
 use crate::tools::impact::{
@@ -64,6 +64,9 @@ pub enum Commands {
 
     /// Manage the persistent background LSP daemon.
     Daemon(DaemonArgs),
+
+    /// Show whether the background daemon is running (same as `daemon --status`).
+    Status(StatusArgs),
 
     /// Stop the background daemon (same as `daemon --stop`).
     Stop(StopArgs),
@@ -116,6 +119,13 @@ pub struct DaemonArgs {
     #[arg(long, conflicts_with_all = ["foreground", "stop"])]
     pub status: bool,
 
+    /// Output status as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
     /// Output status as JSON.
     #[arg(long)]
     pub json: bool,
@@ -327,6 +337,7 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Outline(args) => return handle_outline(args).await,
         Commands::Mcp => run_mcp_stdio().await,
         Commands::Daemon(args) => handle_daemon(args).await,
+        Commands::Status(args) => handle_status(args.json).await,
         Commands::Stop(args) => handle_stop(args.json).await,
         Commands::Doctor(args) => handle_doctor(args).await,
         Commands::Hook(args) => execute_hook(&args.file).await,
@@ -369,6 +380,52 @@ async fn handle_stop(json: bool) -> Result<()> {
     Ok(())
 }
 
+async fn handle_status(json: bool) -> Result<()> {
+    let status = query_daemon_status_if_running().await;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "running": status.is_some(),
+                "status": status
+            }))?
+        );
+        return Ok(());
+    }
+    let Some(status) = status else {
+        println!("fastlsp daemon is not running.");
+        return Ok(());
+    };
+    println!("{}", format_status_text(&status));
+    Ok(())
+}
+
+/// Formats the response to `daemon/status`, with one line for each warm language server.
+fn format_status_text(status: &Value) -> String {
+    let number = |value: &Value, name: &str| value.get(name).and_then(Value::as_u64);
+    let workspaces = status
+        .get("active_workspaces")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut lines = vec![format!(
+        "fastlsp daemon running (pid={}, uptime={}s, active_workspaces={})",
+        number(status, "pid").unwrap_or(0),
+        number(status, "uptime_secs").unwrap_or(0),
+        workspaces.len()
+    )];
+    for workspace in workspaces {
+        let text = |name: &str| workspace.get(name).and_then(Value::as_str).unwrap_or("?");
+        let memory = number(workspace, "rss_bytes")
+            .map_or_else(|| "?".to_string(), |bytes| (bytes >> 20).to_string());
+        lines.push(format!(
+            "  {} ({}): {memory} MiB",
+            strip_windows_verbatim_prefix(text("manifest_root")),
+            text("language")
+        ));
+    }
+    lines.join("\n")
+}
+
 async fn handle_daemon(args: DaemonArgs) -> Result<()> {
     if args.foreground {
         return run_foreground_daemon(DaemonConfig::default()).await;
@@ -379,29 +436,7 @@ async fn handle_daemon(args: DaemonArgs) -> Result<()> {
     }
 
     if args.status {
-        let status = query_daemon_status_if_running().await;
-        if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "running": status.is_some(),
-                    "status": status
-                }))?
-            );
-        } else if let Some(st) = status {
-            let pid = st.get("pid").and_then(Value::as_u64).unwrap_or(0);
-            let uptime = st.get("uptime_secs").and_then(Value::as_u64).unwrap_or(0);
-            let count = st
-                .get("active_workspaces")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            println!(
-                "fastlsp daemon running (pid={pid}, uptime={uptime}s, active_workspaces={count})"
-            );
-        } else {
-            println!("fastlsp daemon is not running.");
-        }
-        return Ok(());
+        return handle_status(args.json).await;
     }
 
     // Default `fastlsp daemon`: ensure background daemon is running and print status.
@@ -473,13 +508,18 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
                 "  [OK]      {:<28} ({:<21}) -> {} [{}]",
                 srv.preset_id,
                 langs,
-                strip_windows_verbatim_prefix(&path.to_string_lossy()),
+                display_path(path),
                 srv.source.map_or("unknown", |source| source.label())
             );
         } else {
             println!(
-                "  [MISSING] {:<28} ({:<21}) -> binary '{}' not found",
-                srv.preset_id, langs, srv.binary_name
+                "  [MISSING] {:<28} ({:<21}) -> binary '{}' not found; install: {}",
+                srv.preset_id,
+                langs,
+                srv.binary_name,
+                srv.install_hint
+                    .as_deref()
+                    .unwrap_or("see its documentation")
             );
         }
     }
@@ -495,11 +535,9 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
 
 async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
-    let target_file = resolve_check_target(args.path.as_deref())
-        .ok()
-        .map(|t| t.file);
     let started = Instant::now();
-    let summary = execute_check(&backend, args.path.as_deref()).await?;
+    let target = resolve_check_target(args.path.as_deref())?;
+    let summary = execute_check_on(&backend, &target).await?;
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
     } else {
@@ -508,7 +546,7 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
     };
     record_tool_invocation(
         "check",
-        target_file.as_deref(),
+        Some(&target.file),
         started.elapsed(),
         output.len() as u64 + 1,
     );
@@ -772,6 +810,10 @@ mod tests {
         assert!(matches!(
             parse(&["fastlsp", "update", "--check"]),
             Ok(Commands::Update(UpdateArgs { check: true }))
+        ));
+        assert!(matches!(
+            parse(&["fastlsp", "status", "--json"]),
+            Ok(Commands::Status(StatusArgs { json: true }))
         ));
         assert!(matches!(
             parse(&["fastlsp", "stop"]),

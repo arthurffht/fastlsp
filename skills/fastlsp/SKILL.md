@@ -1,0 +1,181 @@
+---
+name: fastlsp
+description: Get compiler-accurate diagnostics, references, type signatures and file outlines from a warm language server with the fastlsp CLI or MCP server. Use after editing TypeScript, JavaScript, Python, Rust or Go code to check for errors, before renaming or changing the signature of a symbol to see what it affects, and before reading a large source file.
+license: MIT
+compatibility: Requires the fastlsp binary and an installed language server for the project's language (vtsls, typescript-language-server, basedpyright, pyright, rust-analyzer or gopls).
+metadata:
+  repository: https://github.com/arthurffht/fastlsp
+---
+
+# fastlsp
+
+fastlsp keeps language servers running in a background daemon, so only the first call has to load the project. All tools are read-only. They never change code.
+
+## When to use what
+
+| Situation | Command | MCP tool |
+| --- | --- | --- |
+| You edited a file | `fastlsp check <file>` | `check` |
+| You are about to rename, remove or change a symbol | `fastlsp impact <file> <symbol> --summary-only` | `impact` with `summary_only: true` |
+| You need the type or definition of a name | `fastlsp context <file> <symbol>` | `context` |
+| You are about to read a large file | `fastlsp outline <file>` | `outline` |
+| Results are missing or a call fails | `fastlsp doctor` | none, use the CLI |
+
+There is no `symbols` command. `outline` lists the symbols of a file.
+
+Keep using text search for strings, comments, configuration files and other languages. Run the project's own build and tests before you finish: `check` does not replace them.
+
+## Rules that prevent wrong conclusions
+
+1. **Read the output of `check`, not its exit code.** The command exits with 0 when it completed, even if it found errors.
+2. **Exit code 3 means incomplete.** The server is still loading the project. The output then ends with the warning below, and JSON contains `"indexing": true`. Wait a moment and repeat the call. Do not treat the result as "no errors" or "no references".
+
+   ```text
+   [warning: language server still indexing — results may be incomplete; retry in a moment]
+   ```
+
+3. **Work inside the project.** Relative paths start at the working directory, and files outside the enclosing repository are rejected.
+4. **Save first.** fastlsp reads files from disk.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Complete result, even if it is empty or lists errors |
+| 1 | Error, such as an unknown symbol or a missing language server |
+| 2 | Invalid arguments |
+| 3 | Incomplete result, the language server is still indexing |
+
+## check
+
+`fastlsp check [PATH] [--json]`
+
+Reports up to 20 diagnostics, errors first. `PATH` is a file or a directory and defaults to the working directory.
+
+```text
+$ fastlsp check src/lib.rs
+[error] src/lib.rs:6:5 (E0308) expected String, found u32
+
+$ fastlsp check src/lsp/encoding.rs
+No diagnostics.
+```
+
+With `--json`, the result has the fields `diagnostics`, `total_count`, `truncated_count`, `overflow_notice`, `indexing` and `skipped_files`. Each diagnostic has `uri`, `range`, `severity` (`error`, `warning`, `information` or `hint`), `code`, `source` and `message`. Lines and columns in `range` start at 0. Those in text output start at 1.
+
+Files that are not UTF-8 text cannot be checked. For a directory, a line such as `[note: skipped 2 non-UTF-8/binary files]` counts them.
+
+For automatic checks after an edit, `fastlsp hook --file <FILE>` prints nothing unless the file has errors:
+
+```text
+$ fastlsp hook --file src/lib.rs
+[fastlsp] 1 error in src/lib.rs:
+  L6:5 expected String, found u32
+```
+
+It also stays silent while the server is indexing or if there is none, so silence does not prove that the file is clean.
+
+## impact
+
+`fastlsp impact <FILE> <SYMBOL> [OPTIONS]`
+
+Finds all references to a symbol. `FILE` is any file that contains it, preferably the one that declares it. Start with the summary:
+
+```text
+$ fastlsp impact src/lsp/fuzzy.rs resolve_symbol --summary-only
+References for 'resolve_symbol' (5 total across 2 files):
+src/lsp/fuzzy.rs (3), src/daemon/server/handlers.rs (2)
+```
+
+Then list the call sites you need:
+
+```text
+$ fastlsp impact src/lsp/fuzzy.rs resolve_symbol --limit 3
+References for 'resolve_symbol' (5 total across 2 files):
+src/lsp/fuzzy.rs (3), src/daemon/server/handlers.rs (2)
+  src/daemon/server/handlers.rs:21:39  use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
+  src/daemon/server/handlers.rs:296:9  resolve_symbol(
+  src/lsp/fuzzy.rs:60:8  pub fn resolve_symbol(
+...and 2 more (next: offset 3)
+```
+
+| CLI option | MCP argument | Meaning |
+| --- | --- | --- |
+| `--summary-only` | `summary_only` | Only the number of references per file |
+| `--path-filter <PATTERN>` | `path_filter` | Keep only matching files (glob, path prefix or part of a path) |
+| `--exclude <PATTERN>` | `exclude` | Leave out matching files |
+| `--limit <LIMIT>` | `limit` | Reference lines to print, 30 by default and at most 500 |
+| `--offset <OFFSET>` | `offset` | Reference lines to skip |
+| `--line <LINE>` | `line_hint` | Line of the symbol, starting at 1, if its name occurs more than once |
+| `--json` | none | Structured output |
+
+- The count includes the declaration and imports.
+- Only direct references are listed. For the callers of a caller, run `impact` again on that symbol.
+- A `Note:` at the end names reasons why references may be missing, such as other `tsconfig.*.json` projects.
+
+## context
+
+`fastlsp context <FILE> <SYMBOL> [--line <LINE>] [--json]`
+
+Prints the resolved signature, the documentation and the first lines of the definition.
+
+## outline
+
+`fastlsp outline <FILE> [--json]`
+
+Lists up to 200 symbols with their line ranges. Read only the ranges you need afterwards.
+
+```text
+$ fastlsp outline src/lsp/encoding.rs
+src/lsp/encoding.rs:
+  struct Position (L3-L8)
+    field line (L6)
+    field character (L7)
+  ...
+  fn utf8_byte_col_to_utf16 (L17-L31)
+  fn split_lines_crlf_safe (L33-L40)
+```
+
+## doctor
+
+`fastlsp doctor [--json]`
+
+Shows which language servers were found and where, the state of the daemon and the log directory. Shortened, with a generic home directory:
+
+```text
+$ fastlsp doctor
+fastlsp doctor v0.7.0 (protocol v1)
+...
+Daemon status:  stopped
+
+Language Servers:
+  [MISSING] pyright                      (python               ) -> binary 'pyright-langserver' not found; install: npm install -g pyright
+  [OK]      rust-analyzer                (rust                 ) -> /home/me/.cargo/bin/rust-analyzer [PATH]
+```
+
+- `Daemon status:  stopped` is normal. The next call starts the daemon.
+- `[MISSING]` only matters for the languages of the project, and one server per language is enough. Ask before you install one.
+- `fastlsp status` shows the running daemon, its language servers and their memory use, and `fastlsp stop` stops it. The next call starts a fresh one.
+
+## MCP server
+
+`fastlsp mcp` speaks MCP over stdio. Add it to the client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "fastlsp": {
+      "command": "fastlsp",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`fastlsp install --print-config json` prints this snippet, and `--print-config toml` the TOML version. The client has to start the server inside the project, because that directory decides which files it may read.
+
+| Tool | Required | Optional |
+| --- | --- | --- |
+| `check` | | `path` |
+| `impact` | `file`, `symbol` | `line_hint`, `summary_only`, `path_filter`, `exclude`, `limit`, `offset` |
+| `context` | `file`, `symbol` | `line_hint` |
+| `outline` | `file` | |
+
+Results are the same text as on the command line. MCP has no exit codes, so look for the indexing warning at the end. Failed calls have `isError: true` and a text that starts with `error:`. Arguments of the wrong type are rejected with the JSON-RPC error `-32602`. Calls can run at the same time, and their results arrive in the order in which they finish.

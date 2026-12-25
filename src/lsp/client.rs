@@ -18,6 +18,7 @@ use crate::daemon::registry::ResolvedServer;
 use crate::daemon::root::Language;
 use crate::daemon::sync::FileChangeType;
 use crate::error::{FastLspError, Result};
+use crate::ipc::processes::ProcessTree;
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
 use crate::lsp::encoding::Position;
 use crate::lsp::readiness::{
@@ -40,6 +41,10 @@ pub const LSP_GRACEFUL_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// Bounded wait after forced termination to reap the child process cleanly.
 pub const LSP_FORCE_KILL_WAIT: Duration = Duration::from_millis(500);
+
+/// Bounded wait for the supervisor to confirm the end of a server that was told to stop, in
+/// case the operating system cannot end the process.
+const SUPERVISOR_STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Standard LSP JSON-RPC error code: document content modified while request was in flight.
 pub const LSP_ERR_CONTENT_MODIFIED: i64 = -32801;
@@ -69,6 +74,10 @@ const TSSERVER_DIAGNOSTIC_REQUESTS: [&str; 3] = [
     "semanticDiagnosticsSync",
     "suggestionDiagnosticsSync",
 ];
+
+/// Request that no server implements. Servers have to reject requests starting with `$/` that
+/// they do not know, which makes it a cheap way to find out that they got this far.
+const BARRIER_REQUEST: &str = "$/fastlsp/barrier";
 
 /// Server request announcing that all pulled diagnostics are outdated.
 const DIAGNOSTIC_REFRESH_METHOD: &str = "workspace/diagnostic/refresh";
@@ -463,10 +472,46 @@ impl Connection {
     }
 }
 
+/// Waits for the end of a server process and then cleans up behind it.
+///
+/// The process may be a launcher that dies without its children, which would go on using memory
+/// and keep the output stream open. Ending the whole tree as soon as its root is gone also
+/// fails pending requests right away.
+async fn supervise(
+    mut child: Child,
+    processes: Arc<ProcessTree>,
+    mut stop: watch::Receiver<bool>,
+    ended: watch::Sender<bool>,
+    connection: Arc<Connection>,
+) {
+    let stop_requested = tokio::select! {
+        _ = child.wait() => None,
+        changed = stop.changed() => Some(changed.is_ok()),
+    };
+    match stop_requested {
+        None => {
+            // Pending requests need not wait until the rest of the tree is gone as well.
+            connection.mark_dead("process exited");
+            processes.end().await;
+        }
+        Some(true) => terminate_child_with_bounds(&mut child, &processes).await,
+        // The client was dropped without a shutdown, for example by a cancelled request.
+        Some(false) => {
+            processes.kill();
+            let _ = child.kill().await;
+        }
+    }
+    connection.mark_dead("process exited");
+    ended.send_replace(true);
+}
+
 /// Asynchronous LSP 3.17 JSON-RPC 2.0 client managing a child language server process.
 pub struct LspClient {
-    child: AsyncMutex<Child>,
-    child_pid: Option<u32>,
+    processes: Arc<ProcessTree>,
+    /// Tells the task owning the process to end it. Dropping this does the same, but at once.
+    stop: watch::Sender<bool>,
+    /// Becomes true once the process has ended.
+    ended: watch::Receiver<bool>,
     connection: Arc<Connection>,
     next_id: AtomicU64,
     capabilities: ServerCapabilities,
@@ -504,37 +549,13 @@ impl LspClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        #[cfg(unix)]
-        {
-            // Run each language server in its own process group so descendant workers
-            // (e.g. tsserver, proc-macro-srv) are torn down cleanly on shutdown/eviction.
-            cmd.process_group(0);
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            let daemon_pid = std::process::id();
-            // SAFETY: the hook only makes async-signal-safe system calls and does not
-            // allocate, as required between `fork` and `exec`.
-            unsafe {
-                cmd.pre_exec(move || crate::ipc::unix::terminate_with_parent(daemon_pid));
-            }
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
+        let (mut child, processes) = ProcessTree::spawn(&mut cmd, &logger).map_err(|e| {
             FastLspError::Protocol(format!(
                 "failed to spawn language server '{}': {e}",
                 server.executable.display()
             ))
         })?;
 
-        let child_pid = child.id();
         let stdin = child.stdin.take().ok_or_else(|| {
             FastLspError::Protocol("failed to capture language server stdin".to_string())
         })?;
@@ -605,9 +626,21 @@ impl LspClient {
             reader.mark_dead(&reason);
         });
 
+        let processes = Arc::new(processes);
+        let (stop, stop_requested) = watch::channel(false);
+        let (ended_tx, ended) = watch::channel(false);
+        tokio::spawn(supervise(
+            child,
+            Arc::clone(&processes),
+            stop_requested,
+            ended_tx,
+            Arc::clone(&connection),
+        ));
+
         let mut client = Self {
-            child: AsyncMutex::new(child),
-            child_pid,
+            processes,
+            stop,
+            ended,
             connection,
             next_id: AtomicU64::new(1),
             capabilities: ServerCapabilities::default(),
@@ -634,8 +667,9 @@ impl LspClient {
         Ok(client)
     }
 
-    pub fn child_pid(&self) -> Option<u32> {
-        self.child_pid
+    /// All processes of the server.
+    pub fn processes(&self) -> &Arc<ProcessTree> {
+        &self.processes
     }
 
     pub(crate) fn lock_diagnostics(&self) -> Result<MutexGuard<'_, DiagnosticsStore>> {
@@ -685,14 +719,6 @@ impl LspClient {
 
     /// Returns false once the server process exited or its connection broke.
     pub fn is_alive(&self) -> bool {
-        // The process may have exited before the reader task observes end of stream.
-        let exited = self
-            .child
-            .try_lock()
-            .is_ok_and(|mut child| matches!(child.try_wait(), Ok(Some(_))));
-        if exited {
-            self.connection.mark_dead("process exited");
-        }
         self.connection.alive.load(Ordering::SeqCst)
     }
 
@@ -701,6 +727,17 @@ impl LspClient {
     pub fn supports_pull_diagnostics(&self) -> bool {
         (self.capabilities.diagnostic_provider || self.capabilities.tsserver_requests)
             && !self.pull_diagnostics_unsupported.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the server has handled everything it did before now, so that all of its
+    /// messages about that have arrived. Returns false if it takes longer than `limit`.
+    pub async fn wait_for_barrier(&self, limit: Duration) -> Result<bool> {
+        let reply = self.send_request_once(BARRIER_REQUEST, Value::Null, limit);
+        match reply.await {
+            Ok(_) | Err(FastLspError::LspRpc { .. }) => Ok(true),
+            Err(FastLspError::Timeout(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     async fn initialize(&self, workspace_root: &Path) -> Result<Value> {
@@ -1094,44 +1131,21 @@ impl LspClient {
             let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, self.notify("exit", Value::Null)).await;
         }
 
-        let mut child = self.child.lock().await;
-        terminate_child_with_bounds(&mut child, self.child_pid).await;
+        self.stop.send_replace(true);
+        let mut ended = self.ended.clone();
+        let _ = timeout(SUPERVISOR_STOP_LIMIT, ended.wait_for(|ended| *ended)).await;
     }
 }
 
-/// Waits briefly for `child` to exit cleanly, then escalates to process-tree (Windows)
-/// or process-group (Unix) termination and reaps the child so no zombies remain.
-pub async fn terminate_child_with_bounds(child: &mut Child, pid: Option<u32>) {
-    if matches!(
-        timeout(LSP_GRACEFUL_EXIT_WAIT, child.wait()).await,
-        Ok(Ok(_))
-    ) {
-        #[cfg(unix)]
-        if let Some(p) = pid {
-            crate::ipc::unix::terminate_process_group(p);
-        }
-        return;
+/// Waits briefly for `child`, the root of `processes`, to exit cleanly, then ends what is left
+/// of the tree and reaps the child so no zombies remain.
+pub async fn terminate_child_with_bounds(child: &mut Child, processes: &ProcessTree) {
+    let _ = timeout(LSP_GRACEFUL_EXIT_WAIT, child.wait()).await;
+    // The child belongs to the tree until it is reaped, so do that while the tree ends.
+    let (reaped, ()) = tokio::join!(timeout(LSP_FORCE_KILL_WAIT, child.wait()), processes.end());
+    if !matches!(reaped, Ok(Ok(_))) {
+        let _ = timeout(LSP_FORCE_KILL_WAIT, child.kill()).await;
     }
-
-    #[cfg(windows)]
-    if let Some(p) = pid {
-        crate::ipc::windows::terminate_process_tree(p);
-    }
-
-    #[cfg(unix)]
-    if let Some(p) = pid {
-        crate::ipc::unix::terminate_process_group(p);
-        if matches!(
-            timeout(Duration::from_millis(300), child.wait()).await,
-            Ok(Ok(_))
-        ) {
-            return;
-        }
-        crate::ipc::unix::force_kill_process_group(p);
-    }
-
-    let _ = child.kill().await;
-    let _ = timeout(LSP_FORCE_KILL_WAIT, child.wait()).await;
 }
 
 async fn dispatch_incoming_message(
@@ -1253,8 +1267,9 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
                 return;
             };
             let kind = params["value"]["kind"].as_str().unwrap_or_default();
+            let title = params["value"]["title"].as_str().unwrap_or_default();
             if let Ok(mut tracker) = connection.progress.lock() {
-                tracker.on_progress(token, kind);
+                tracker.on_progress(token, kind, title);
             }
             connection.signal_activity();
         }
@@ -1481,7 +1496,6 @@ mod tests {
         let mut cmd = {
             let mut c = Command::new("sh");
             c.args(["-c", "sleep 30"]);
-            c.process_group(0);
             c
         };
 
@@ -1490,9 +1504,9 @@ mod tests {
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().expect("spawn test child");
-        let pid = child.id();
-        terminate_child_with_bounds(&mut child, pid).await;
+        let (mut child, processes) =
+            ProcessTree::spawn(&mut cmd, &FileLogger::noop()).expect("spawn test child");
+        terminate_child_with_bounds(&mut child, &processes).await;
 
         // After bounded teardown, child must already be reaped with an exit status.
         assert!(

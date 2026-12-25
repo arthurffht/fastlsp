@@ -102,8 +102,8 @@ struct Observation {
     push_items: bool,
     /// The server has pushed for any document before.
     session_published: bool,
-    /// Pushed diagnostics are the only source, and one that covers the synced version is
-    /// certain to come.
+    /// Pushed diagnostics are the only source, and one that covers the synced version, or
+    /// replaces an early one that only claims to, is certain to come.
     awaiting_push: bool,
     /// The project is still being loaded, so any diagnostics are preliminary.
     loading: bool,
@@ -252,6 +252,29 @@ impl LspClient {
                 continue;
             }
 
+            let analyzing = progress.is_analyzing();
+            if progress.signal() == ReadinessSignal::SourceScan && !analyzing {
+                let early_push = {
+                    let store = self.lock_diagnostics()?;
+                    let fresh =
+                        store.has_fresh_push(target.uri, target.push_baseline, target.version);
+                    (fresh && !store.is_push_final(target.uri))
+                        .then(|| store.push_revision(target.uri))
+                };
+                if let Some(push_revision) = early_push {
+                    // The server says whether it is done right after the push.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !self.wait_for_barrier(remaining).await? {
+                        return Ok(true);
+                    }
+                    if !self.progress().is_analyzing() {
+                        self.lock_diagnostics()?
+                            .mark_push_final(target.uri, push_revision);
+                    }
+                    continue;
+                }
+            }
+
             let observation = {
                 let store = self.lock_diagnostics()?;
                 let fresh_push =
@@ -267,7 +290,8 @@ impl LspClient {
                 Observation {
                     pull,
                     fresh_push,
-                    awaiting_push: will_push && !fresh_push && pull == PullOutcome::Unavailable,
+                    awaiting_push: (analyzing || (will_push && !fresh_push))
+                        && pull == PullOutcome::Unavailable,
                     loading,
                     published,
                     push_items: store.has_push_items(target.uri),

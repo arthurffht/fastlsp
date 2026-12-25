@@ -61,7 +61,7 @@ pub fn format_stats_table(snapshot: &StatsSnapshot) -> String {
     ));
     lines.push(sep.clone());
     for (k, v) in summary_rows {
-        lines.push(format!("| {:<k_width$} | {:<v_width$} |", k, v));
+        lines.push(format!("| {k:<k_width$} | {v:<v_width$} |"));
     }
     lines.push(sep);
 

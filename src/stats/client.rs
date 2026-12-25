@@ -233,6 +233,7 @@ pub fn detect_client(session: Option<&str>, fallback: &str) -> String {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code, reason = "walks a Win32 process snapshot")]
 fn ancestor_processes() -> Vec<AncestorProcess> {
     use std::collections::{HashMap, HashSet};
     use windows_sys::Win32::{
@@ -240,10 +241,10 @@ fn ancestor_processes() -> Vec<AncestorProcess> {
         System::Diagnostics::ToolHelp::*,
     };
 
+    let mut table: HashMap<u32, (u32, String)> = HashMap::new();
     // SAFETY: CreateToolhelp32Snapshot returns either INVALID_HANDLE_VALUE or a
     // valid snapshot handle that we close before returning. PROCESSENTRY32W is
     // zero-initialized with dwSize set to its exact byte size as required by Win32.
-    let mut table: HashMap<u32, (u32, String)> = HashMap::new();
     unsafe {
         let handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if handle == INVALID_HANDLE_VALUE {
@@ -304,6 +305,7 @@ fn parse_cmdline_bytes(bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "calls `getppid`")]
 fn ancestor_processes() -> Vec<AncestorProcess> {
     use std::collections::HashSet;
 
@@ -359,6 +361,7 @@ fn parse_ps_ppid_comm(output: &str) -> Option<(u32, String)> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "calls `getppid`")]
 fn ancestor_processes() -> Vec<AncestorProcess> {
     use std::collections::HashSet;
 

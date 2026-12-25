@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Output};
 use std::time::{Duration, Instant};
 
+use fastlsp::lsp::uri::display_path;
 use fastlsp::tools::INDEXING_WARNING;
 use serde_json::{json, Value};
 use support::{wait_until, Cli, Daemon, Workspace};
@@ -57,6 +58,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "running_daemon_finds_servers_on_the_path_of_the_client",
         running_daemon_finds_servers_on_the_path_of_the_client,
+    ),
+    (
+        "directory_check_skips_files_that_are_not_text",
+        directory_check_skips_files_that_are_not_text,
+    ),
+    (
+        "errors_name_the_file_without_internals",
+        errors_name_the_file_without_internals,
+    ),
+    (
+        "status_is_an_alias_of_the_daemon_option",
+        status_is_an_alias_of_the_daemon_option,
     ),
     (
         "doctor_reports_servers_of_the_workspace",
@@ -324,6 +337,94 @@ fn running_daemon_finds_servers_on_the_path_of_the_client() {
     let server = active["server_path"].as_str().expect("server path");
     assert!(server.contains("rust-analyzer"), "{server}");
     assert_eq!(workspace.count("initialize"), 1);
+}
+
+fn directory_check_skips_files_that_are_not_text() {
+    let workspace = Workspace::new("echo");
+    let root = workspace.root();
+    std::fs::write(root.join("a_latin1.ts"), b"// caf\xe9\n").expect("write file");
+    let cli = Cli::new(&workspace);
+
+    let nothing_left = cli.run(&["check", "."]);
+    assert_eq!(nothing_left.status.code(), Some(1), "{nothing_left:?}");
+    let stderr = String::from_utf8_lossy(&nothing_left.stderr).into_owned();
+    assert!(
+        stderr.contains("(skipped 1 non-UTF-8/binary file)"),
+        "{stderr}"
+    );
+
+    std::fs::write(root.join("b_binary.ts"), b"G@\0\x11").expect("write file");
+    workspace.write("c_valid.ts", "export const a = 1;\n");
+    let check = cli.run(&["check", "."]);
+    assert!(check.status.success(), "{check:?}");
+    let stdout = String::from_utf8_lossy(&check.stdout).into_owned();
+    assert!(stdout.contains("c_valid.ts from server 1"), "{stdout}");
+    assert!(
+        stdout.contains("[note: skipped 2 non-UTF-8/binary files]"),
+        "{stdout}"
+    );
+    let check = cli.run(&["check", ".", "--json"]);
+    let summary: Value = serde_json::from_slice(&check.stdout).expect("JSON report");
+    assert_eq!(summary["skipped_files"], 2);
+}
+
+fn errors_name_the_file_without_internals() {
+    let workspace = Workspace::new("echo");
+    let latin1 = workspace.root().join("latin1.ts");
+    std::fs::write(latin1, b"// caf\xe9\n").expect("write file");
+    let cli = Cli::new(&workspace);
+    for (args, reason, name) in [
+        (["check", "gone.ts"], "error: file not found: ", "gone.ts"),
+        (["outline", "gone.ts"], "error: file not found: ", "gone.ts"),
+        (
+            ["check", "latin1.ts"],
+            "error: not a UTF-8 text file: ",
+            "latin1.ts",
+        ),
+    ] {
+        let out = cli.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.starts_with(reason), "{stderr}");
+        assert!(stderr.trim_end().ends_with(name), "{stderr}");
+        assert!(!stderr.contains(r"\\?\"), "{stderr}");
+    }
+}
+
+fn status_is_an_alias_of_the_daemon_option() {
+    let workspace = Workspace::new("echo");
+    workspace.write("main.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let text = |args: &[&str]| {
+        let out = cli.run(args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(text(&["status"]), "fastlsp daemon is not running.");
+    assert_eq!(text(&["daemon", "--status"]), text(&["status"]));
+
+    assert!(cli.run(&["check", "main.ts"]).status.success());
+    let status = text(&["status"]);
+    assert!(
+        status.starts_with("fastlsp daemon running (pid="),
+        "{status}"
+    );
+    assert!(status.contains("active_workspaces=1)"), "{status}");
+    assert!(status.ends_with(" MiB"), "{status}");
+    let json: Value = serde_json::from_str(&text(&["status", "--json"])).expect("status JSON");
+    let memory = &json["status"]["active_workspaces"][0]["rss_bytes"];
+    assert!(memory.as_u64().is_some_and(|bytes| bytes > 0), "{json}");
+    let own_memory = &json["status"]["rss_bytes"];
+    assert!(own_memory.as_u64().is_some_and(|bytes| bytes > 0), "{json}");
+
+    // Paths look like the user would write them, also in JSON.
+    let active = &json["status"]["active_workspaces"][0];
+    let root = display_path(workspace.root());
+    assert_eq!(active["manifest_root"], root.as_str());
+    for path in [&active["server_path"], &json["status"]["log_file"]] {
+        let path = path.as_str().expect("path");
+        assert!(!path.starts_with(r"\\?\"), "{path}");
+    }
 }
 
 fn doctor_reports_servers_of_the_workspace() {

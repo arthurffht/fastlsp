@@ -58,7 +58,8 @@ pub enum ReadinessSignal {
     ServerStatus,
     /// Pyright and its forks: a log message with the number of source files found. They
     /// answer reference searches from the open files before that. Their progress reports
-    /// belong to single requests, not to loading.
+    /// belong to single requests or to the analysis of open files, see
+    /// [`ProgressTracker::is_analyzing`], but not to loading.
     SourceScan,
     /// TypeScript servers: the end of the progress shown while `tsserver` loads a project,
     /// or any published diagnostics. A second process that only sees single files answers
@@ -153,12 +154,28 @@ impl ProgressTracker {
 
     /// Returns true while any reported background work is unfinished.
     pub fn has_running_work(&self) -> bool {
+        self.quiescent == Some(false)
+            || (self.tracks_progress() && self.has_open_tokens(ANNOUNCED_TOKEN_LIMIT))
+    }
+
+    /// Returns true while Pyright or one of its forks still has open files to analyze.
+    ///
+    /// They analyze in slices. After each one, they publish the diagnostics of every changed
+    /// file, whether it was its turn yet or not. For those still waiting, these are the
+    /// diagnostics of the previous content under the version of the new one. Right after that,
+    /// they report progress if there is anything left to do, and its end once there is not.
+    pub fn is_analyzing(&self) -> bool {
+        // Progress begins after the client has confirmed it, which a busy server only notices
+        // at the end of the next slice.
+        self.signal == ReadinessSignal::SourceScan && self.has_open_tokens(MISSING_SIGNAL_LIMIT)
+    }
+
+    fn has_open_tokens(&self, announced_limit: Duration) -> bool {
         !self.active_tokens.is_empty()
-            || self.quiescent == Some(false)
             || self
                 .announced_tokens
                 .values()
-                .any(|at| at.elapsed() < ANNOUNCED_TOKEN_LIMIT)
+                .any(|at| at.elapsed() < announced_limit)
     }
 
     /// Returns true once the server has reported any background work.
@@ -196,15 +213,22 @@ impl ProgressTracker {
 
     /// Records a `window/workDoneProgress/create` request.
     pub fn on_progress_created(&mut self, token: String) {
+        self.announced_tokens.insert(token, Instant::now());
         if self.tracks_progress() {
-            self.announced_tokens.insert(token, Instant::now());
             self.note_loading_progress();
         }
     }
 
-    /// Processes a `$/progress` notification payload.
-    pub fn on_progress(&mut self, token: String, kind: &str) {
+    /// Processes a `$/progress` notification payload. Only `begin` has a `title`.
+    pub fn on_progress(&mut self, token: String, kind: &str, title: &str) {
         if !self.tracks_progress() {
+            self.announced_tokens.remove(&token);
+            // Unlike single requests, the analysis of open files has no title.
+            if kind == "begin" && title.is_empty() {
+                self.active_tokens.insert(token);
+            } else if kind == "end" {
+                self.active_tokens.remove(&token);
+            }
             return;
         }
         match kind {
@@ -412,20 +436,20 @@ mod tests {
         tracker.on_progress_created("tok1".to_string());
         assert_eq!(tracker.state(), ServerReadiness::Indexing);
         assert!(!tracker.seen_progress());
-        tracker.on_progress("tok1".to_string(), "begin");
-        tracker.on_progress("tok2".to_string(), "begin");
-        tracker.on_progress("tok1".to_string(), "report");
+        tracker.on_progress("tok1".to_string(), "begin", "Loading");
+        tracker.on_progress("tok2".to_string(), "begin", "Loading");
+        tracker.on_progress("tok1".to_string(), "report", "");
         assert_eq!(loading(&tracker), [true, true]);
 
         // Only the end of the last active token counts as settling.
-        tracker.on_progress("tok1".to_string(), "end");
+        tracker.on_progress("tok1".to_string(), "end", "");
         assert_eq!(tracker.state(), ServerReadiness::Indexing);
         assert_eq!(tracker.settle_count(), 0);
-        tracker.on_progress("tok2".to_string(), "end");
+        tracker.on_progress("tok2".to_string(), "end", "");
         assert_eq!(tracker.state(), ServerReadiness::Ready);
         assert_eq!(tracker.settle_count(), 1);
         assert!(tracker.settled_at().is_some());
-        tracker.on_progress("unknown".to_string(), "end");
+        tracker.on_progress("unknown".to_string(), "end", "");
         assert_eq!(tracker.settle_count(), 1);
     }
 
@@ -442,11 +466,11 @@ mod tests {
     #[test]
     fn work_reported_before_initialization_ends_counts() {
         let mut tracker = ProgressTracker::new(ReadinessSignal::ProgressOnly);
-        tracker.on_progress("early".to_string(), "begin");
+        tracker.on_progress("early".to_string(), "begin", "Loading");
         assert_eq!(tracker.state(), ServerReadiness::Indexing);
         tracker.on_initialized(false);
         assert_eq!(tracker.state(), ServerReadiness::Indexing);
-        tracker.on_progress("early".to_string(), "end");
+        tracker.on_progress("early".to_string(), "end", "");
         assert_eq!(tracker.state(), ServerReadiness::Ready);
     }
 
@@ -460,8 +484,8 @@ mod tests {
         tracker.on_server_status(&status(false));
         // Phases follow each other with gaps that must not be taken for the end.
         for phase in ["Fetching", "Roots Scanned"] {
-            tracker.on_progress(phase.to_string(), "begin");
-            tracker.on_progress(phase.to_string(), "end");
+            tracker.on_progress(phase.to_string(), "begin", "Loading");
+            tracker.on_progress(phase.to_string(), "end", "");
             assert_eq!(loading(&tracker), [true, true], "{phase}");
         }
 
@@ -473,7 +497,7 @@ mod tests {
 
         // A compiler run is work in progress, but does not hold up other requests.
         let generation = tracker.generation();
-        tracker.on_progress("flycheck".to_string(), "begin");
+        tracker.on_progress("flycheck".to_string(), "begin", "Loading");
         assert_eq!(loading(&tracker), [false, false]);
         assert_eq!(tracker.state(), ServerReadiness::Indexing);
         // Repeated and malformed reports change nothing.
@@ -495,14 +519,14 @@ mod tests {
             assert!(!tracker.on_log_message("Found that source file"));
             // Progress of a single request says nothing about loading.
             tracker.on_progress_created("references".to_string());
-            tracker.on_progress("references".to_string(), "begin");
-            tracker.on_progress("references".to_string(), "end");
+            tracker.on_progress("references".to_string(), "begin", "Loading");
+            tracker.on_progress("references".to_string(), "end", "");
             assert_eq!(loading(&tracker), [false, true]);
 
             assert!(tracker.on_log_message("Found 1246 source files"));
             assert_eq!(loading(&tracker), [false, false]);
             let generation = tracker.generation();
-            tracker.on_progress("references".to_string(), "begin");
+            tracker.on_progress("references".to_string(), "begin", "Loading");
             assert_eq!(tracker.generation(), generation);
             assert_eq!(tracker.state(), ServerReadiness::Ready);
         }
@@ -512,13 +536,47 @@ mod tests {
     }
 
     #[test]
+    fn analysis_of_open_files_is_told_from_requests() {
+        for preset in ["pyright", "basedpyright"] {
+            let mut tracker = tracker(preset);
+            assert!(tracker.on_log_message("Found 3 source files"));
+            let generation = tracker.generation();
+            assert!(!tracker.is_analyzing());
+
+            // Until it begins, any progress may be the one of the analysis.
+            tracker.on_progress_created("references".to_string());
+            assert!(tracker.is_analyzing());
+            tracker.on_progress("references".to_string(), "begin", "Finding references");
+            assert!(!tracker.is_analyzing());
+
+            tracker.on_progress_created("analysis".to_string());
+            assert!(tracker.is_analyzing());
+            tracker.on_progress("analysis".to_string(), "begin", "");
+            tracker.on_progress("analysis".to_string(), "report", "");
+            tracker.on_progress("references".to_string(), "end", "");
+            assert!(tracker.is_analyzing());
+            tracker.on_progress("analysis".to_string(), "end", "");
+            assert!(!tracker.is_analyzing());
+
+            // Other requests do not depend on it.
+            assert_eq!(tracker.generation(), generation);
+            assert_eq!(tracker.settle_count(), 1);
+            assert_eq!(tracker.state(), ServerReadiness::Ready);
+        }
+
+        let mut other = tracker("gopls");
+        other.on_progress("load".to_string(), "begin", "");
+        assert!(!other.is_analyzing());
+    }
+
+    #[test]
     fn project_load_is_awaited_until_progress_ends_or_diagnostics_arrive() {
         for preset in ["vtsls", "typescript-language-server"] {
             let mut by_progress = tracker(preset);
             assert_eq!(loading(&by_progress), [true, true]);
-            by_progress.on_progress("load".to_string(), "begin");
+            by_progress.on_progress("load".to_string(), "begin", "Loading");
             assert_eq!(loading(&by_progress), [true, true]);
-            by_progress.on_progress("load".to_string(), "end");
+            by_progress.on_progress("load".to_string(), "end", "");
             assert_eq!(loading(&by_progress), [false, false]);
             // Opening a file of another project loads that one too.
             by_progress.on_progress_created("next".to_string());

@@ -46,9 +46,10 @@ The [stats ledger](CONFIGURATION.md#files) records the tool, client name, worksp
 
 ## Resource limits
 
-- IPC and LSP messages are capped at 64 MB.
+- IPC and LSP messages are capped at 64 MiB.
 - At most 128 documents per language server, 64 files with diagnostics outside the workspace, and 8192 pending file changes are kept.
 - A daemon connection handles at most 32 requests at a time.
-- At most three workspaces stay warm, and idle ones are shut down after 15 minutes.
-- A language server process that passes 2 GiB of memory is stopped.
-- On Windows, language servers belong to a job object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end when the daemon does. On Linux, the kernel sends them `SIGTERM` when the daemon dies (`PR_SET_PDEATHSIG`).
+- The MCP server runs at most 16 tool calls at a time.
+- At most six language servers stay warm (`FASTLSP_MAX_SERVERS`, up to 64), and idle ones are shut down after 15 minutes. Servers with requests in progress are kept until these end.
+- A language server that passes 2 GiB of memory, including its child processes, is stopped.
+- On Windows, each language server and its child processes belong to a job object of their own (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so they end together, and at the latest when the daemon does. On Linux, the kernel sends them `SIGTERM` when the daemon dies (`PR_SET_PDEATHSIG`).

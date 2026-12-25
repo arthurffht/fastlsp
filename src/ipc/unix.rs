@@ -123,6 +123,7 @@ pub async fn connect_unix_client() -> Result<UnixStream> {
 
 /// Opens (creating if needed) a `0600` lock file and applies `flock` with `operation`.
 /// The lock is released when the returned file is closed.
+#[allow(unsafe_code, reason = "calls `flock`")]
 fn lock_file(path: &Path, operation: libc::c_int) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
@@ -153,15 +154,20 @@ pub struct StartupLock {
 }
 
 impl StartupLock {
-    pub fn acquire() -> Result<Self> {
-        let _dir = ensure_private_dir()?;
-        let file = lock_file(&lock_path(), libc::LOCK_EX).map_err(sandbox_or_io)?;
+    pub async fn acquire() -> Result<Self> {
+        // Waits for as long as another process or request holds the lock.
+        let locked = tokio::task::spawn_blocking(|| {
+            let _dir = ensure_private_dir()?;
+            lock_file(&lock_path(), libc::LOCK_EX).map_err(sandbox_or_io)
+        });
+        let file = locked.await.map_err(DaemonError::BackgroundTask)??;
         Ok(Self { _file: file })
     }
 }
 
 /// Spawns the background daemon in its own session, so Ctrl-C and signals sent to the
 /// caller's process group or terminal do not reach it.
+#[allow(unsafe_code, reason = "`pre_exec` is an unsafe function")]
 pub fn spawn_detached_daemon(exe: &Path) -> Result<()> {
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", "--foreground"])
@@ -182,13 +188,26 @@ pub fn spawn_detached_daemon(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Makes the process that `cmd` starts end together with this one.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "`pre_exec` is an unsafe function")]
+pub fn end_with_daemon(cmd: &mut tokio::process::Command) {
+    let daemon_pid = std::process::id();
+    // SAFETY: the hook only makes async-signal-safe system calls and does not allocate, as
+    // required between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(move || terminate_with_parent(daemon_pid));
+    }
+}
+
 /// Asks the kernel to send `SIGTERM` to the calling process when `parent_pid` dies, so
 /// language servers do not outlive a daemon killed with `SIGKILL`.
 ///
 /// Meant to run between `fork` and `exec`. The kernel tracks the parent *thread*, which
 /// is safe here because runtime worker threads live as long as the daemon.
 #[cfg(target_os = "linux")]
-pub fn terminate_with_parent(parent_pid: u32) -> io::Result<()> {
+#[allow(unsafe_code, reason = "calls `prctl` and `getppid`")]
+fn terminate_with_parent(parent_pid: u32) -> io::Result<()> {
     // SAFETY: `prctl` and `getppid` are plain system calls without memory arguments.
     let parent_alive = unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
@@ -241,17 +260,25 @@ pub fn force_kill_process_group(pid: u32) {
     signal_process_group(pid, libc::SIGKILL);
 }
 
-fn signal_process_group(pid: u32, sig: i32) {
-    if let Ok(pgid) = i32::try_from(pid) {
-        if pgid > 0 {
-            // SAFETY: Signals process group `-pgid`. Children always lead their own group.
-            // There is no fallback to the plain PID, which may belong to an unrelated
-            // process once the child has been reaped.
-            unsafe {
-                libc::kill(-pgid, sig);
-            }
-        }
-    }
+/// Returns true while the process group has any member, including those not reaped yet.
+pub fn process_group_exists(pid: u32) -> bool {
+    // The null signal is only checked, not delivered.
+    signal_process_group(pid, 0)
+}
+
+/// Returns false if the group has no members.
+#[allow(unsafe_code, reason = "calls `kill`")]
+fn signal_process_group(pid: u32, sig: i32) -> bool {
+    // `kill` takes -1 for every process there is, not for a group.
+    let Some(pgid) = i32::try_from(pid).ok().filter(|pgid| *pgid > 1) else {
+        return false;
+    };
+    // SAFETY: Signals process group `-pgid`. Children always lead their own group.
+    // There is no fallback to the plain PID, which may belong to an unrelated
+    // process once the child has been reaped.
+    let sent = unsafe { libc::kill(-pgid, sig) == 0 };
+    // Other errors are about members that must not be signaled, so there are some.
+    sent || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Queries the resident set size (RSS) in bytes for `pid`.
@@ -260,6 +287,7 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     {
         let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        #[allow(unsafe_code, reason = "calls `sysconf`")]
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size <= 0 {
@@ -270,24 +298,136 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let kb: u64 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .ok()?;
+        let listing = run_ps(&["-o", "rss=", "-p", &pid.to_string()])?;
+        let kb: u64 = listing.trim().parse().ok()?;
         Some(kb.saturating_mul(1024))
     }
+}
+
+/// Returns the output of `ps`, or `None` if it fails. What a failed run printed until then may
+/// be incomplete.
+#[cfg(not(target_os = "linux"))]
+fn run_ps(args: &[&str]) -> Option<String> {
+    let output = Command::new("ps")
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Returns the `(pid, parent_pid)` pairs of all running processes.
+#[cfg(target_os = "linux")]
+pub fn snapshot_process_parents() -> Vec<(u32, u32)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read(entry.path().join("stat")).ok()?;
+            Some((pid, parse_stat_parent(&stat)?))
+        })
+        .collect()
+}
+
+/// Reads the parent from `/proc/<pid>/stat`: `pid (name) state ppid ...`. The name may contain
+/// anything, including spaces, parentheses and invalid UTF-8.
+#[cfg(target_os = "linux")]
+fn parse_stat_parent(stat: &[u8]) -> Option<u32> {
+    let end_of_name = stat.iter().rposition(|byte| *byte == b')')?;
+    let rest = std::str::from_utf8(&stat[end_of_name + 1..]).ok()?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// A running process as listed by `ps`.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListedProcess {
+    pub pid: u32,
+    pub parent: u32,
+    /// Resident memory in bytes.
+    pub resident: u64,
+}
+
+/// Lists all running processes with a single call of `ps`, or none if that fails.
+#[cfg(not(target_os = "linux"))]
+pub fn list_processes() -> Vec<ListedProcess> {
+    run_ps(&["-axo", "pid=,ppid=,rss="])
+        .map(|listing| parse_process_list(&listing))
+        .unwrap_or_default()
+}
+
+/// Parses lines of process ID, parent and resident memory in KiB.
+#[cfg(not(target_os = "linux"))]
+fn parse_process_list(listing: &str) -> Vec<ListedProcess> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            Some(ListedProcess {
+                pid: fields.next()?.parse().ok()?,
+                parent: fields.next()?.parse().ok()?,
+                resident: fields.next()?.parse::<u64>().ok()?.saturating_mul(1024),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parent_is_found_behind_any_process_name() {
+        for (stat, parent) in [
+            ("12 (node) S 7 12 12 0", Some(7)),
+            ("12 (a) R 1 (b c) S 9 12", Some(9)),
+            ("12 (cut", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_stat_parent(stat.as_bytes()), parent, "{stat}");
+        }
+        let own = (std::process::id(), std::os::unix::process::parent_id());
+        assert!(snapshot_process_parents().contains(&own));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn process_list_is_parsed_with_any_alignment() {
+        let process = |pid, parent, resident| ListedProcess {
+            pid,
+            parent,
+            resident,
+        };
+        assert_eq!(
+            parse_process_list("    1     0  12345\n  812   1 0\nheader\n99999   812   2\n"),
+            [
+                process(1, 0, 12345 * 1024),
+                process(812, 1, 0),
+                process(99999, 812, 2048)
+            ]
+        );
+        let own = std::process::id();
+        assert!(list_processes()
+            .iter()
+            .any(|p| p.pid == own && p.resident > 0));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn output_of_a_failed_ps_is_ignored() {
+        let own = std::process::id().to_string();
+        assert!(run_ps(&["-o", "pid=", "-p", &own]).is_some_and(|out| out.trim() == own));
+        // No process has this ID.
+        assert_eq!(run_ps(&["-o", "pid=", "-p", "99999999"]), None);
+    }
 
     #[tokio::test]
     async fn live_socket_is_never_replaced_and_stale_socket_is() {

@@ -1,3 +1,6 @@
+// Library code reports failures as `FastLspError`. Tests may panic.
+#![cfg_attr(not(test), warn(clippy::expect_used, clippy::unwrap_used))]
+
 pub mod bench;
 pub mod cli;
 pub mod daemon;

@@ -16,6 +16,8 @@ pub struct CheckTarget {
     pub file: PathBuf,
     pub workspace_root: PathBuf,
     pub workspace_wide: bool,
+    /// Source files in the requested directory that are not UTF-8 text.
+    pub skipped_files: usize,
 }
 
 /// Resolves an optional file or directory path into a canonical target file
@@ -32,21 +34,28 @@ pub fn resolve_check_target(path: Option<&Path>) -> Result<CheckTarget> {
             file: canonical,
             workspace_root,
             workspace_wide: false,
+            skipped_files: 0,
         });
     }
 
     if canonical.is_dir() {
-        let rep = find_representative_source_file(&canonical).ok_or_else(|| {
-            FastLspError::LanguageUnsupported(format!(
+        let search = find_representative_source_file(&canonical);
+        let rep = search.file.ok_or_else(|| {
+            let mut message = format!(
                 "no supported source files found under {}",
                 canonical.display()
-            ))
+            );
+            if search.skipped > 0 {
+                message.push_str(&format!(" ({})", describe_skipped(search.skipped)));
+            }
+            FastLspError::LanguageUnsupported(message)
         })?;
         let confined_rep = confine_path_to_workspace(&rep, &workspace_root)?;
         return Ok(CheckTarget {
             file: confined_rep,
             workspace_root,
             workspace_wide: true,
+            skipped_files: search.skipped,
         });
     }
 
@@ -62,7 +71,14 @@ pub async fn execute_check(
     backend: &ToolBackend,
     path: Option<&Path>,
 ) -> Result<DiagnosticsSummary> {
-    let target = resolve_check_target(path)?;
+    execute_check_on(backend, &resolve_check_target(path)?).await
+}
+
+/// Executes `check` like [`execute_check`] on a target that is already resolved.
+pub async fn execute_check_on(
+    backend: &ToolBackend,
+    target: &CheckTarget,
+) -> Result<DiagnosticsSummary> {
     let resp = backend
         .request(
             "lsp/check",
@@ -77,7 +93,13 @@ pub async fn execute_check(
 
     let mut summary: DiagnosticsSummary = serde_json::from_value(resp)?;
     enforce_check_cap(&mut summary);
+    summary.skipped_files = target.skipped_files;
     Ok(summary)
+}
+
+fn describe_skipped(count: usize) -> String {
+    let noun = if count == 1 { "file" } else { "files" };
+    format!("skipped {count} non-UTF-8/binary {noun}")
 }
 
 /// Enforces the hard top-20 cap defensively on any `DiagnosticsSummary`.
@@ -92,16 +114,21 @@ pub fn enforce_check_cap(summary: &mut DiagnosticsSummary) {
 
 /// Formats `DiagnosticsSummary` into a compact, deterministic text report.
 pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> String {
+    let mut lines = Vec::with_capacity(summary.diagnostics.len() + 3);
     if summary.diagnostics.is_empty() && !summary.indexing {
-        return "No diagnostics.".to_string();
+        lines.push("No diagnostics.".to_string());
     }
-
-    let mut lines = Vec::with_capacity(summary.diagnostics.len() + 2);
     for diag in &summary.diagnostics {
         lines.push(format_diagnostic_line(diag, cwd));
     }
     if let Some(notice) = &summary.overflow_notice {
         lines.push(notice.clone());
+    }
+    if summary.skipped_files > 0 {
+        lines.push(format!(
+            "[note: {}]",
+            describe_skipped(summary.skipped_files)
+        ));
     }
     finish_report(lines, summary.indexing)
 }
@@ -158,6 +185,7 @@ mod tests {
             truncated_count: 0,
             overflow_notice: None,
             indexing: false,
+            skipped_files: 0,
         };
         enforce_check_cap(&mut summary);
         assert_eq!(summary.diagnostics.len(), MAX_DIAGNOSTICS_CAP);
@@ -179,5 +207,23 @@ mod tests {
         assert_eq!(format_check_text(&summary, None), "No diagnostics.");
         summary.indexing = true;
         assert_eq!(format_check_text(&summary, None), INDEXING_WARNING);
+    }
+
+    #[test]
+    fn skipped_files_are_mentioned_before_the_warning() {
+        let mut summary = DiagnosticsSummary {
+            skipped_files: 1,
+            ..DiagnosticsSummary::default()
+        };
+        assert_eq!(
+            format_check_text(&summary, None),
+            "No diagnostics.\n[note: skipped 1 non-UTF-8/binary file]"
+        );
+        summary.skipped_files = 2;
+        summary.indexing = true;
+        assert_eq!(
+            format_check_text(&summary, None),
+            format!("[note: skipped 2 non-UTF-8/binary files]\n{INDEXING_WARNING}")
+        );
     }
 }

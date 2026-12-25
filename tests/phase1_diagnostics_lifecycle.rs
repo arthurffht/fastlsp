@@ -2,6 +2,8 @@
 //!
 //! See `support` for how the scripted server works.
 
+#![allow(unsafe_code, reason = "tests signal the processes they started")]
+
 mod support;
 
 use std::fs;
@@ -13,7 +15,9 @@ use fastlsp::lsp::settle::WaitLimits;
 use fastlsp::tools::check::format_check_text;
 use fastlsp::tools::INDEXING_WARNING;
 use serde_json::json;
-use support::{fake_server, kill_process, messages, wait_until, Cli, Daemon, Workspace};
+use support::{
+    crash_process, fake_server, kill_process, messages, wait_until, Cli, Daemon, Workspace,
+};
 
 const TESTS: &[(&str, fn())] = &[
     (
@@ -27,6 +31,22 @@ const TESTS: &[(&str, fn())] = &[
     (
         "check_awaits_delayed_push_for_the_edited_version",
         check_awaits_delayed_push_for_the_edited_version,
+    ),
+    (
+        "early_push_of_a_busy_server_is_not_a_result",
+        early_push_of_a_busy_server_is_not_a_result,
+    ),
+    (
+        "servers_end_with_their_helpers_but_without_each_other",
+        servers_end_with_their_helpers_but_without_each_other,
+    ),
+    (
+        "servers_with_active_requests_are_not_evicted",
+        servers_with_active_requests_are_not_evicted,
+    ),
+    (
+        "number_of_warm_servers_is_configurable",
+        number_of_warm_servers_is_configurable,
     ),
     (
         "dead_server_is_replaced_without_serving_its_cache",
@@ -157,6 +177,88 @@ fn dead_server_is_replaced_without_serving_its_cache() {
     kill_process(second[0]);
     assert!(daemon.server_pids().is_empty());
     assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 3"]);
+}
+
+fn early_push_of_a_busy_server_is_not_a_result() {
+    let workspace = Workspace::python("analyzes-in-slices");
+    let daemon = Daemon::with_cold_start(Duration::from_secs(3));
+    // The early push claims to cover the version that was just sent.
+    for version in 1..=3 {
+        let file = workspace.write("main.py", &format!("a = {version}\n"));
+        let summary = daemon.check(&file);
+        assert_eq!(messages(&summary), [format!("version {version}")]);
+        assert!(!summary.indexing);
+    }
+
+    workspace.signal("stuck");
+    let file = workspace.write("main.py", "a = 4\n");
+    assert!(daemon.check(&file).indexing);
+}
+
+fn servers_end_with_their_helpers_but_without_each_other() {
+    let crashing = Workspace::new("starts-helper");
+    let sibling = Workspace::python("starts-helper");
+    let crashing_file = crashing.write("main.ts", "export const a = 1;\n");
+    let sibling_file = sibling.write("main.py", "a = 1\n");
+    let daemon = Daemon::new();
+    daemon.check(&crashing_file);
+    daemon.check(&sibling_file);
+    assert!(crashing.helper_is_running() && sibling.helper_is_running());
+
+    crash_process(crashing.state("pid").parse().expect("server pid"));
+    wait_until("helper of the crashed server to end", || {
+        !crashing.helper_is_running()
+    });
+    assert!(sibling.helper_is_running());
+    assert_eq!(
+        messages(&daemon.check(&sibling_file)),
+        ["main.py from server 1"]
+    );
+    assert_eq!(daemon.server_pids().len(), 1);
+
+    drop(daemon);
+    assert_eq!(sibling.count("exit"), 1);
+    assert!(!sibling.helper_is_running());
+}
+
+fn servers_with_active_requests_are_not_evicted() {
+    let busy = Workspace::new("slow-symbols");
+    let other = Workspace::new("echo");
+    let busy_file = busy.write("main.ts", "export const a = 1;\n");
+    let other_file = other.write("main.ts", "export const a = 1;\n");
+    let daemon = Daemon::with_config(DaemonConfig {
+        max_workspaces: 1,
+        ..DaemonConfig::default()
+    });
+
+    let pending = daemon.start("lsp/outline", json!({ "file": busy_file }));
+    wait_until("outline to be requested", || {
+        busy.count("textDocument/documentSymbol") == 1
+    });
+    daemon.check(&other_file);
+    assert_eq!(daemon.server_pids().len(), 2);
+
+    busy.signal("finish-symbols");
+    let response = daemon.runtime.block_on(pending).expect("outline");
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(busy.count("initialize"), 1);
+
+    // Unused now, it has to make room.
+    daemon.check(&other_file);
+    wait_until("server above the limit to exit", || busy.count("exit") == 1);
+    assert_eq!(other.count("exit"), 0);
+}
+
+fn number_of_warm_servers_is_configurable() {
+    let workspace = Workspace::new("echo");
+    let cli = Cli::new(&workspace);
+    let start = cli
+        .command(&["daemon"])
+        .env("FASTLSP_MAX_SERVERS", "2")
+        .output()
+        .expect("start daemon");
+    assert!(start.status.success(), "{start:?}");
+    assert_eq!(cli.status()["status"]["max_workspaces"], 2);
 }
 
 fn server_dying_mid_request_is_retried_promptly() {
@@ -308,8 +410,8 @@ fn linux_servers_do_not_outlive_a_killed_daemon() {
     assert!(check.status.success(), "{check:?}");
     let server = cli.active_workspaces()[0]["pid"].as_u64().expect("pid");
 
-    // SAFETY: signals the daemon started by this test.
     let daemon = cli.daemon_pid().expect("daemon running");
+    // SAFETY: signals the daemon started by this test.
     assert_eq!(unsafe { libc::kill(daemon, libc::SIGKILL) }, 0);
     wait_until("language server to be terminated", || {
         // The state follows the parenthesized command name. A zombie has terminated and

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -57,3 +60,35 @@ jobs:
           cargo run --quiet --bin fastlsp -- --version
           cargo run --quiet --bin fastlsp -- doctor
           cargo test --test e2e_binary_smoke -- --nocapture
+
+  msrv:
+    name: Minimum Supported Rust Version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          version="$(tr -d '\r' < Cargo.toml | sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p')"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.msrv.outputs.version }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Check that everything compiles
+        run: cargo check --all-targets --locked
+
+  deny:
+    name: Dependency Policy
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check advisories, licenses, bans and sources
+        uses: EmbarkStudios/cargo-deny-action@v2

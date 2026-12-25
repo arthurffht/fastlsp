@@ -10,10 +10,25 @@ description = "Persistent, sub-50ms polyglot LSP daemon and MCP server for codin
 keywords = ["lsp", "mcp", "daemon", "language-server", "cli"]
 categories = ["development-tools", "command-line-utilities"]
 readme = "README.md"
+# Only what is needed to build, document and license the crate. `assets/fastlsp.ico` has to
+# stay, because `build.rs` embeds it into Windows binaries.
 exclude = [
-    ".github/*",
-    "bench/*",
-    "server.json",
+    "/.github/",
+    "/_site-previews/",
+    "/assets/*.svg",
+    "/bench/",
+    "/scripts/",
+    "/site/",
+    "/skills/",
+    "/deny.toml",
+    "/install.ps1",
+    "/install.sh",
+    "/llms.txt",
+    "/server.json",
+    "*.gif",
+    "*.mp4",
+    "*.png",
+    "*.webm",
 ]
 
 [dependencies]
@@ -73,6 +88,24 @@ harness = false
 [[test]]
 name = "phase3_readiness_and_discovery"
 harness = false
+
+[lints.rust]
+# System calls need `unsafe`. Code that makes them opts out explicitly and says why.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+uninlined_format_args = "warn"
+unused_async = "warn"
 
 [profile.release]
 opt-level = "z"

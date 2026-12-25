@@ -13,13 +13,14 @@ use super::{lock, DaemonConfig, DaemonState};
 use crate::daemon::logger::FileLogger;
 use crate::daemon::root::WorkspaceKey;
 use crate::error::Result;
-use crate::ipc::{ipc_endpoint_display, process_rss_bytes};
+use crate::ipc::ipc_endpoint_display;
+use crate::ipc::processes::ProcessTable;
 
 /// Time granted to open connections to deliver their last responses on shutdown.
 const CONNECTION_DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 impl DaemonState {
-    fn run_watchdog_tick(&self) {
+    async fn run_watchdog_tick(&self) {
         let now = Instant::now();
         let mut evicted: Vec<(WorkspaceKey, Arc<WorkspaceSession>, String)> = Vec::new();
 
@@ -28,30 +29,33 @@ impl DaemonState {
             pool.drop_abandoned();
 
             // 1. Evict workspaces exceeding idle TTL (default 15 minutes).
-            for key in pool.lru.evict_idle(now, self.config.idle_ttl) {
-                if let Some(session) = pool.remove(&key) {
-                    evicted.push((key, session, "idle TTL expired".to_string()));
-                }
+            for (key, session) in pool.evict_idle(now, self.config.idle_ttl) {
+                evicted.push((key, session, "idle TTL expired".to_string()));
             }
 
-            // 2. Drop sessions whose language server exited on its own.
+            // 2. Return to the limit after it was exceeded because all sessions were in use.
+            for (key, session) in pool.evict_excess() {
+                evicted.push((key, session, "too many warm workspaces".to_string()));
+            }
+
+            // 3. Drop sessions whose language server exited on its own.
             for (key, session) in pool.take_dead() {
                 evicted.push((key, session, "language server exited".to_string()));
             }
             pool.ready()
         };
 
-        // 3. Per-child RSS watchdog check.
-        for (key, session) in sessions {
-            let Some(pid) = session.client.child_pid() else {
+        // 4. Memory of each server including its child processes. One that is in use is left
+        // alone until a later tick.
+        let memory = measure_memory(&sessions).await;
+        for ((key, session), rss) in sessions.into_iter().zip(memory) {
+            let Some(rss) = rss else {
                 continue;
             };
-            let Some(rss) = process_rss_bytes(pid) else {
-                continue;
-            };
-            if rss > self.config.max_child_rss_bytes && self.remove_session(&key, &session) {
+            if rss > self.config.max_child_rss_bytes && self.remove_unused_session(&key, &session) {
                 let reason = format!(
-                    "child PID {pid} RSS ({} MB) exceeded limit ({} MB)",
+                    "memory of the processes below PID {} ({} MB) exceeded limit ({} MB)",
+                    session.client.processes().root(),
                     rss / (1024 * 1024),
                     self.config.max_child_rss_bytes / (1024 * 1024)
                 );
@@ -59,7 +63,7 @@ impl DaemonState {
             }
         }
 
-        // 4. Shutdown daemon itself if completely idle for TTL with zero active sessions.
+        // 5. Shutdown daemon itself if completely idle for TTL with zero active sessions.
         let idle_for = now.saturating_duration_since(*lock(&self.last_activity));
         if idle_for >= self.config.idle_ttl && lock(&self.pool).slots.is_empty() {
             self.logger
@@ -81,6 +85,30 @@ impl DaemonState {
     }
 }
 
+/// Returns the memory used by the language server of each session including all of its child
+/// processes, or `None` where it is not known.
+pub(super) async fn measure_memory(
+    sessions: &[(WorkspaceKey, Arc<WorkspaceSession>)],
+) -> Vec<Option<u64>> {
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let trees: Vec<_> = sessions
+        .iter()
+        .map(|(_, session)| Arc::clone(session.client.processes()))
+        .collect();
+    let count = trees.len();
+    tokio::task::spawn_blocking(move || {
+        let processes = ProcessTable::capture();
+        trees
+            .iter()
+            .map(|tree| processes.resident_bytes(tree))
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| vec![None; count])
+}
+
 /// Runs the persistent daemon in the foreground until shutdown signal or idle TTL.
 ///
 /// Strictly writes zero output to `stdout`; all telemetry goes to rotating log files.
@@ -98,7 +126,7 @@ pub async fn run_foreground_daemon(config: DaemonConfig) -> Result<()> {
 
     let (state, mut shutdown_rx) = DaemonState::new(config, logger.clone());
 
-    // Periodic idle-TTL & per-child RSS watchdog.
+    // Periodic idle-TTL & memory watchdog.
     let watchdog_state = Arc::clone(&state);
     let mut watchdog_shutdown = shutdown_rx.clone();
     let watchdog_handle = tokio::spawn(async move {
@@ -106,7 +134,7 @@ pub async fn run_foreground_daemon(config: DaemonConfig) -> Result<()> {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    watchdog_state.run_watchdog_tick();
+                    watchdog_state.run_watchdog_tick().await;
                 }
                 _ = watchdog_shutdown.changed() => {
                     if *watchdog_shutdown.borrow() {

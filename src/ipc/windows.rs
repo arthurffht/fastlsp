@@ -7,9 +7,10 @@ use std::time::Duration;
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
+use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_BUSY, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, ERROR_MORE_DATA, ERROR_PIPE_BUSY, FALSE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -19,22 +20,26 @@ use windows_sys::Win32::Security::{
     TOKEN_USER,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
+    PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, ReleaseMutex,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, INFINITE,
-    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    STARTUPINFOW,
+    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken, OpenThread,
+    ReleaseMutex, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_SUSPENDED, DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, STARTUPINFOW, THREAD_SUSPEND_RESUME,
 };
 
+use crate::daemon::logger::FileLogger;
 use crate::error::{DaemonError, FastLspError, Result};
+use crate::ipc::processes::collect_descendant_pids;
 use crate::ipc::{is_sandbox_permission_error, user_scope_hash};
 
 /// Returns the user-scoped Windows Named Pipe path: `\\.\pipe\fastlsp-<user-hash>`.
@@ -205,16 +210,44 @@ pub async fn connect_pipe_client() -> Result<NamedPipeClient> {
     Err(DaemonError::PipeBusy(name).into())
 }
 
-/// Atomic Win32 named mutex serializing daemon startup across concurrent CLI invocations.
+/// Serializes daemon startup across all processes and concurrent requests of the user.
+///
+/// Windows ties a mutex to the thread that acquired it, whereas a task may continue on another
+/// one after every `await`. A thread of its own therefore holds it until this guard is dropped.
 pub struct StartupMutex {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl StartupMutex {
+    pub async fn acquire() -> Result<Self> {
+        let (acquired, outcome) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("fastlsp-startup".to_string())
+            .spawn(move || {
+                let (mutex, result) = match NamedMutex::acquire() {
+                    Ok(mutex) => (Some(mutex), Ok(())),
+                    Err(err) => (None, Err(err)),
+                };
+                if acquired.send(result).is_ok() && mutex.is_some() {
+                    // Returns once the guard, and with it the sender, is dropped.
+                    let _ = released.recv();
+                }
+            })?;
+        outcome
+            .await
+            .map_err(|_| io::Error::other("the startup lock thread ended"))??;
+        Ok(Self { _release: release })
+    }
+}
+
+/// Named Win32 mutex owned by the current thread.
+struct NamedMutex {
     handle: HANDLE,
 }
 
-// SAFETY: Win32 mutex handles can be owned and closed cleanly across threads when released by owner.
-unsafe impl Send for StartupMutex {}
-
-impl StartupMutex {
-    pub fn acquire() -> Result<Self> {
+impl NamedMutex {
+    fn acquire() -> Result<Self> {
         let mutex_name = format!("Local\\fastlsp-startup-{}", user_scope_hash());
         let wide: Vec<u16> = mutex_name
             .encode_utf16()
@@ -240,7 +273,7 @@ impl StartupMutex {
     }
 }
 
-impl Drop for StartupMutex {
+impl Drop for NamedMutex {
     fn drop(&mut self) {
         if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
             // SAFETY: `self.handle` is owned by this RAII guard.
@@ -253,14 +286,19 @@ impl Drop for StartupMutex {
     }
 }
 
-/// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so every
-/// spawned child language server terminates automatically if the daemon exits or crashes.
+/// Win32 Job Object holding the processes of one language server.
+///
+/// It is configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so they all end when the
+/// daemon exits or crashes. Servers never share a job: launchers put their children into jobs
+/// of their own, Windows nests those, and ending one server could then take others with it.
+#[derive(Debug)]
 pub struct ChildJobObject {
     handle: HANDLE,
 }
 
 // SAFETY: Job object handles are kernel objects safe to use across threads.
 unsafe impl Send for ChildJobObject {}
+// SAFETY: see above. No method changes the handle after creation.
 unsafe impl Sync for ChildJobObject {}
 
 impl ChildJobObject {
@@ -296,32 +334,63 @@ impl ChildJobObject {
         Ok(Self { handle })
     }
 
-    /// Assigns a spawned child process PID into this Job Object.
-    pub fn assign_pid(&self, pid: u32) -> Result<()> {
-        // SAFETY: Opens target child process with rights required by `AssignProcessToJobObject`.
-        let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid) };
-        if proc_handle.is_null() {
-            return Err(FastLspError::Io(io::Error::last_os_error()));
-        }
-
-        // SAFETY: Both handles are valid Win32 kernel handles.
-        let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
-        let last_err = if ok == 0 {
-            // SAFETY: Reads thread-local Win32 error code immediately after failure.
-            Some(unsafe { GetLastError() })
-        } else {
-            None
-        };
-
-        // SAFETY: Close temporary process handle.
-        unsafe {
-            CloseHandle(proc_handle);
-        }
-
-        if let Some(code) = last_err {
-            return Err(FastLspError::Io(io::Error::from_raw_os_error(code as i32)));
+    /// Adds `child`, whose future descendants then belong to this job as well.
+    fn assign(&self, child: &Child) -> io::Result<()> {
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("the process has already exited"))?;
+        // SAFETY: `child` keeps the process handle open, and it has all access rights.
+        if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Ends every process of this job, including those in jobs nested into it.
+    pub fn terminate(&self) {
+        // SAFETY: `self.handle` is a valid job handle with all access rights.
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+
+    /// Returns the processes of this job, including those in jobs nested into it.
+    pub fn process_ids(&self) -> Vec<u32> {
+        // The list follows a header of two `u32`, which take the space of one ID on 64-bit
+        // systems and of two on 32-bit ones.
+        const HEADER: usize = size_of::<u64>() / size_of::<usize>();
+        let mut capacity = 32;
+        loop {
+            let mut buffer = vec![0usize; HEADER + capacity];
+            // SAFETY: `buffer` is writable for the given number of bytes and aligned for
+            // `JOBOBJECT_BASIC_PROCESS_ID_LIST`, whose fields are at most pointer-sized.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicProcessIdList,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    (buffer.len() * size_of::<usize>()) as u32,
+                    ptr::null_mut(),
+                )
+            };
+            let too_small = ok == 0
+                && io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA as i32);
+            if ok == 0 && !too_small {
+                return Vec::new();
+            }
+            // SAFETY: the call above initialized the header, which fits into `buffer`.
+            let header = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+            if too_small {
+                capacity = (capacity * 2).max(header.NumberOfAssignedProcesses as usize + 8);
+                continue;
+            }
+            let listed = header.NumberOfProcessIdsInList as usize;
+            return buffer[HEADER..]
+                .iter()
+                .take(listed)
+                .map(|pid| *pid as u32)
+                .collect();
+        }
     }
 }
 
@@ -335,6 +404,99 @@ impl Drop for ChildJobObject {
             self.handle = ptr::null_mut();
         }
     }
+}
+
+/// Starts `cmd` in a new job object of its own and without a console window.
+///
+/// The process is created suspended and only runs once it belongs to the job. Assigning a
+/// running one is a race: it may already have exited, or have started children that would stay
+/// outside. If there is a problem with the job, the process runs without it.
+pub fn spawn_in_job(
+    cmd: &mut Command,
+    logger: &FileLogger,
+) -> io::Result<(Child, Option<ChildJobObject>)> {
+    let warn = |action: &str, err: &dyn std::fmt::Display| {
+        logger.warn(
+            "daemon:job",
+            &format!("failed to {action} Job Object: {err}"),
+        );
+    };
+    let job = ChildJobObject::create()
+        .inspect_err(|err| warn("create", err))
+        .ok();
+    let Some(job) = job else {
+        return Ok((cmd.creation_flags(CREATE_NO_WINDOW).spawn()?, None));
+    };
+
+    let mut child = cmd
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .spawn()?;
+    let assigned = job.assign(&child);
+    if let Err(err) = resume_process(child.id().unwrap_or_default()) {
+        // Nothing else would ever end a suspended process.
+        let _ = child.start_kill();
+        return Err(err);
+    }
+    match assigned {
+        Ok(()) => Ok((child, Some(job))),
+        Err(err) => {
+            warn("assign language server to", &err);
+            Ok((child, None))
+        }
+    }
+}
+
+/// Lets a process created with `CREATE_SUSPENDED` run.
+///
+/// The standard library does not give access to the handle of the main thread, so it is
+/// looked up among the threads of the system.
+fn resume_process(pid: u32) -> io::Result<()> {
+    // SAFETY: Creates a read-only snapshot of all threads.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut resumed = Err(io::Error::other("the process has no thread to resume"));
+    // SAFETY: Zero-initialized `THREADENTRY32` with `dwSize` set to the struct size.
+    let mut entry: THREADENTRY32 = unsafe { zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized.
+    let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while found {
+        if entry.th32OwnerProcessID == pid {
+            resumed = resume_thread(entry.th32ThreadID);
+            if resumed.is_err() {
+                break;
+            }
+        }
+        // SAFETY: Advances to the next thread entry of the snapshot.
+        found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: Closes the snapshot handle opened above.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    resumed
+}
+
+fn resume_thread(thread_id: u32) -> io::Result<()> {
+    // SAFETY: Opens the thread with nothing but the right to resume it.
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, thread_id) };
+    if thread.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `thread` is a valid handle. Threads that are not suspended are not affected.
+    let previous = unsafe { ResumeThread(thread) };
+    let outcome = if previous == u32::MAX {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: Closes the thread handle opened above.
+    unsafe {
+        CloseHandle(thread);
+    }
+    outcome
 }
 
 /// Spawns the background daemon completely detached with `bInheritHandles = FALSE`.
@@ -411,31 +573,6 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
-/// Computes all transitive descendant PIDs of `root_pid` from `(pid, parent_pid)` pairs,
-/// returned in leaves-first order so children are terminated before their parents.
-pub fn collect_descendant_pids(root_pid: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
-    use std::collections::{HashSet, VecDeque};
-
-    let mut visited = HashSet::new();
-    visited.insert(root_pid);
-
-    let mut queue = VecDeque::new();
-    queue.push_back(root_pid);
-
-    let mut bfs_order = Vec::new();
-    while let Some(current) = queue.pop_front() {
-        for &(pid, parent_pid) in pairs {
-            if parent_pid == current && pid != 0 && visited.insert(pid) {
-                bfs_order.push(pid);
-                queue.push_back(pid);
-            }
-        }
-    }
-
-    bfs_order.reverse();
-    bfs_order
-}
-
 /// Terminates `root_pid` and every transitive child process in its process tree so
 /// wrapper shims (`rustup`, `node`, `cmd`) cannot leave orphaned language servers behind.
 pub fn terminate_process_tree(root_pid: u32) {
@@ -452,7 +589,8 @@ pub fn terminate_process_tree(root_pid: u32) {
     terminate_single_pid(root_pid);
 }
 
-fn snapshot_process_parents() -> Vec<(u32, u32)> {
+/// Returns the `(pid, parent_pid)` pairs of all running processes.
+pub fn snapshot_process_parents() -> Vec<(u32, u32)> {
     // SAFETY: Creates a read-only process snapshot via Win32 ToolHelp API.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
@@ -512,28 +650,58 @@ mod tests {
         assert!(rss > 0);
     }
 
-    #[test]
-    fn collects_descendant_pids_leaves_first_and_handles_cycles() {
-        let pairs = vec![
-            (100, 1),
-            (200, 100),
-            (201, 100),
-            (300, 200),
-            (301, 201),
-            // Unrelated process
-            (999, 1),
-            // Synthetic cycle to verify termination safety
-            (400, 300),
-            (300, 400),
-        ];
-        let descendants = collect_descendant_pids(100, &pairs);
-        assert_eq!(descendants.len(), 5);
-        assert!(!descendants.contains(&100));
-        assert!(!descendants.contains(&999));
-        // Leaf 400 must appear before its parent 300, and 300 before 200.
-        let pos = |p: u32| descendants.iter().position(|&x| x == p).unwrap();
-        assert!(pos(400) < pos(300));
-        assert!(pos(300) < pos(200));
-        assert!(pos(301) < pos(201));
+    #[tokio::test]
+    async fn startup_mutex_is_released_whichever_thread_drops_it() {
+        let first = StartupMutex::acquire().await.unwrap();
+        let second = tokio::spawn(StartupMutex::acquire());
+        sleep(Duration::from_millis(100)).await;
+        assert!(!second.is_finished(), "the mutex is still held");
+        std::thread::spawn(move || drop(first)).join().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(30), second).await;
+        assert!(second.unwrap().unwrap().is_ok());
+    }
+
+    /// Servers that exit at once used to make assigning them fail with `os error 5` or `87`.
+    #[tokio::test]
+    async fn every_process_joins_a_job_of_its_own_before_it_runs() {
+        for _ in 0..20 {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/c", "exit 7"]);
+            let (mut child, job) = spawn_in_job(&mut cmd, &FileLogger::noop()).unwrap();
+            assert!(job.is_some());
+            let status = child.wait().await.unwrap();
+            assert_eq!(
+                status.code(),
+                Some(7),
+                "the process ran after being resumed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn job_lists_more_processes_than_fit_at_first() {
+        let job = ChildJobObject::create().unwrap();
+        assert!(job.process_ids().is_empty());
+        let mut children = Vec::new();
+        for _ in 0..40 {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/c", "pause"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            job.assign(&child).unwrap();
+            children.push(child);
+        }
+        let listed = job.process_ids();
+        for child in &children {
+            assert!(listed.contains(&child.id().unwrap()));
+        }
+        job.terminate();
+        for child in &mut children {
+            child.wait().await.unwrap();
+        }
+        assert!(job.process_ids().is_empty());
     }
 }

@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.7.0] - 2026-12-24
+## [0.7.0] - 2026-12-25
 
 ### Added
 
@@ -15,6 +15,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `check`, `impact`, `context` and `outline` end with `[warning: language server still indexing — results may be incomplete; retry in a moment]` when the server did not finish loading the project in time. The CLI then exits with code 3, and JSON output contains `"indexing": true`.
 - `FASTLSP_INDEXING_TIMEOUT_SECS` sets how long requests wait for a server to load a project.
 - `daemon --status --json` reports the path of each running language server, and `doctor` tells where it found each server.
+- `AGENTS.md`, `ARCHITECTURE.md`, `CODE_OF_CONDUCT.md`, `llms.txt`, and a reusable agent skill in `skills/fastlsp/SKILL.md`.
+- CI checks the minimum supported Rust version (1.85), and dependencies for known vulnerabilities, licenses and sources (`deny.toml`).
+- `docs/BENCHMARKS.md` with measurements of 0.7.0 on four repositories, and `scripts/bench-v070.mjs` to reproduce them.
+- `scripts/verify-gopls.mjs`, which checks fastlsp end to end with a real `gopls`.
+- `fastlsp status [--json]`, the same as `daemon --status`. The text also lists each language server with its memory use.
+- `FASTLSP_MAX_SERVERS` sets how many language servers stay warm (1 to 64).
+- `doctor` and the error for a missing language server show the command that installs it.
+- The MCP server supports `notifications/cancelled`.
 
 ### Changed
 
@@ -24,6 +32,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `check` requests the diagnostics of `typescript-language-server` and `vtsls` directly from `tsserver`, and waits for the report of Pyright and BasedPyright on the current content of the file.
 - Reference searches may take up to 45 seconds instead of 20.
 - The descriptions of the MCP tools say when each one is a better choice than text search or a shell build. The schema of all four tools takes about 369 tokens.
+- `fastlsp ui` has the look of the website, works on narrow screens, and does not color agents by name anymore. It still loads nothing from the network. The Windows icon shows the current logo. Other pages can no longer embed the dashboard in a frame.
+- The crate no longer contains the website, media and other files that are not needed to build it.
+- `SECURITY.md` lists the supported versions, and states that servers installed inside a repository are used before those on `PATH`.
+- `server.json` no longer refers to a crates.io package, because fastlsp is not published there yet.
+- Six language servers stay warm instead of three, so the packages of a monorepo no longer replace each other all the time. A server is never evicted while it works on a request.
+- The MCP server runs tool calls concurrently. A slow call no longer delays `ping` or other calls.
+- MCP tool arguments of the wrong type are rejected with `-32602` instead of being ignored.
+- The 2 GiB memory limit and the memory in `status` cover all processes of a language server. Before, only the first one counted, which is a small launcher for many installations of Pyright and TypeScript servers.
+- `check` on a directory skips source files that are not UTF-8 text, and says how many. JSON output has the count in `skipped_files`.
+- Error messages name the file that was not found, and no longer contain `daemon error (-32000):` or the Windows path prefix `\\?\`.
+
+### Removed
+
+- `assets/demo-bench.gif`, which nothing displayed anymore.
 
 ### Fixed
 
@@ -33,6 +55,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `outline` no longer reports an empty file while the server is starting.
 - Language servers are found on the `PATH` of the client that sends a request, not only on that of the process that happened to start the daemon.
 - Servers installed at the root of a monorepo (`.venv`, `venv`, `.conda`, `node_modules/.bin`) are found from its packages, and `doctor` looks in the same places as the daemon.
+- `check` no longer reports the diagnostics of the previous content of a Python file right after an edit, while Pyright or BasedPyright is still analyzing the project.
+- On Windows, a language server that crashes or is stopped no longer takes other servers with it, and no longer leaves child processes such as `node.exe` behind.
+- The MCP server no longer exits when it receives a line that is not valid UTF-8. It answers with the error `-32700`.
+- One file that is not UTF-8 text no longer makes `check` on its directory fail.
+- A missing file in a workspace that is reached through a link, such as `/tmp` on macOS, is reported as not found instead of as a violation of the security policy. A missing file behind a broken link that leads out of the workspace is now rejected as one.
+- On Linux and macOS, child processes of a language server that ignore `SIGTERM` are killed when the server crashes or exits.
+- `status --json` shows the workspace of each language server without the Windows path prefix `\\?\`.
 
 ## [0.6.0] - 2026-12-24
 

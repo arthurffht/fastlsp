@@ -38,6 +38,21 @@ All numbers in this report are measured directly on real hardware using `fastlsp
 | `fastapi` | `fastapi/fastapi` | Python | `7cc661ea2f63568045e62e654fb1f5dc7beabc71` | Linux 6.12 x86_64 | Measured |
 | `zod` | `colinhacks/zod` | TypeScript | `43ef1883df72bf73116cd49c5f9e5be057a6ced1` | Linux 6.12 x86_64 | Measured |
 
+## Later Measurements (0.6.0 and 0.7.0)
+
+The sections below were measured with `0.1.0` unless they say otherwise. These newer results were taken on Windows 11 with an Intel Core i7-3770 and 16 GB of RAM.
+
+| Measurement | Version | Baseline | `fastlsp` | Change |
+| --- | --- | ---: | ---: | ---: |
+| Check after an edit, `fastapi/fastapi` | `0.6.0` | 10.27 s (`pyright fastapi`, whole package) | **1.37 s** (`fastlsp check fastapi/applications.py`, edited file) | **7.5x** |
+| References to `match`, `honojs/hono` at `4e045df` | `0.7.0` | 11,115 tokens (`git grep -nw match -- src`) | **169 tokens** (`fastlsp impact src/router.ts match --summary-only`) | **-98.5%** |
+| `fastlsp daemon --status` round trip | `0.7.0` | | **18.7 ms** (median of 31 runs, process start included) | |
+| `tools/list` schema, four tools | `0.7.0` | | **1,475 chars** (~369 tokens) | |
+| Release binary, Windows x86_64 | `0.7.0` | | **1,847,808 bytes** | |
+
+- The FastAPI check is a single recorded run. Both commands started together, right after the same edit, with the daemon already warm.
+- Tokens in this table are counted with the `o200k_base` encoding, on output with LF line endings. The schema estimate uses `ceil(chars / 4)`.
+
 ## Whole-Task Benchmark (10-Cycle Agent Loop)
 
 Single-call speedups show peak latency, while a realistic coding session repeats `check → outline → impact` across multiple edit cycles. Measured with `fastlsp 0.4.0` on Linux 6.12 x86_64 using [`bench/whole_task.sh`](whole_task.sh):

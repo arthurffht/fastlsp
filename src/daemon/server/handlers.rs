@@ -9,19 +9,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::documents::SyncedDocument;
+use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
 use super::{lock, DaemonState};
 use crate::daemon::root::Language;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
-    ipc_endpoint_display, process_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
+    ipc_endpoint_display, measure_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
 };
 use crate::lsp::client::LspClient;
 use crate::lsp::diagnostics::MAX_DIAGNOSTICS_CAP;
 use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
 use crate::lsp::readiness::{LoadedAnswer, QueryScope};
 use crate::lsp::settle::DiagnosticsTarget;
-use crate::lsp::uri::strip_windows_verbatim_prefix;
+use crate::lsp::uri::display_path;
 
 /// Time granted to a server to list the symbols of a document before its text is searched.
 const SYMBOL_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
@@ -36,7 +37,9 @@ pub struct ActiveWorkspaceInfo {
     #[serde(default)]
     pub server_path: String,
     pub readiness: String,
+    /// The process that was started, which may only be a launcher.
     pub pid: Option<u32>,
+    /// Memory of that process and all of its descendants.
     pub rss_bytes: Option<u64>,
 }
 
@@ -64,7 +67,7 @@ impl DaemonState {
 
     async fn dispatch_rpc(&self, req: &IpcRequest) -> Result<Value> {
         match req.method.as_str() {
-            "daemon/status" => Ok(self.rpc_status()),
+            "daemon/status" => Ok(self.rpc_status().await),
             "daemon/shutdown" => {
                 self.logger
                     .info("daemon:rpc", "shutdown requested by client");
@@ -79,40 +82,38 @@ impl DaemonState {
         }
     }
 
-    fn rpc_status(&self) -> Value {
+    async fn rpc_status(&self) -> Value {
         let (dead, sessions) = {
             let mut pool = lock(&self.pool);
             (pool.take_dead(), pool.ready())
         };
         retire_sessions(dead.into_iter().map(|(_, session)| session));
+        let own_pid = std::process::id();
+        let (memory, own_memory) =
+            tokio::join!(measure_memory(&sessions), measure_rss_bytes(own_pid));
         let active: Vec<ActiveWorkspaceInfo> = sessions
             .into_iter()
-            .map(|(key, session)| {
-                let pid = session.client.child_pid();
-                ActiveWorkspaceInfo {
-                    manifest_root: key.manifest_root.display().to_string(),
-                    language: key.language.config_key().to_string(),
-                    preset: session.preset_id.clone(),
-                    server_path: strip_windows_verbatim_prefix(
-                        &session.executable.to_string_lossy(),
-                    )
-                    .to_string(),
-                    readiness: format!("{:?}", session.client.readiness()).to_lowercase(),
-                    pid,
-                    rss_bytes: pid.and_then(process_rss_bytes),
-                }
+            .zip(memory)
+            .map(|((key, session), rss_bytes)| ActiveWorkspaceInfo {
+                manifest_root: display_path(&key.manifest_root),
+                language: key.language.config_key().to_string(),
+                preset: session.preset_id.clone(),
+                server_path: display_path(&session.executable),
+                readiness: format!("{:?}", session.client.readiness()).to_lowercase(),
+                pid: Some(session.client.processes().root()),
+                rss_bytes,
             })
             .collect();
 
         json!({
-            "pid": std::process::id(),
-            "rss_bytes": process_rss_bytes(std::process::id()),
+            "pid": own_pid,
+            "rss_bytes": own_memory,
             "binary_version": crate::BINARY_VERSION,
             "protocol_version": crate::PROTOCOL_VERSION,
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "connections_accepted": self.connections_accepted.load(Ordering::Relaxed),
             "ipc_endpoint": ipc_endpoint_display(),
-            "log_file": self.logger.log_file_path().map(|p| p.display().to_string()),
+            "log_file": self.logger.log_file_path().map(|path| display_path(&path)),
             "max_workspaces": self.config.max_workspaces,
             "idle_ttl_secs": self.config.idle_ttl.as_secs(),
             "active_workspaces": active
@@ -126,11 +127,12 @@ impl DaemonState {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let SyncedDocument {
-            client,
+            session,
             uri,
             snapshot,
             ..
         } = self.sync_requested_file(req).await?;
+        let client = &session.client;
 
         let target = DiagnosticsTarget {
             uri: &uri,
@@ -157,10 +159,11 @@ impl DaemonState {
         let mut document = self.sync_requested_file(req).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
-        let SyncedDocument { client, uri, .. } = document;
+        let SyncedDocument { session, uri, .. } = document;
+        let client = &session.client;
         let answer = client
-            .answer_when_loaded(QueryScope::Project, self.cold_start(&client), || async {
-                let found = requested.locate(&client, &uri).await?;
+            .answer_when_loaded(QueryScope::Project, self.cold_start(client), || async {
+                let found = requested.locate(client, &uri).await?;
                 let references = client.references(&uri, found.at.position(), true).await;
                 Ok(json!({ "found": found_json(&found), "references": references? }))
             })
@@ -174,10 +177,11 @@ impl DaemonState {
         let mut document = self.sync_requested_file(req).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
-        let SyncedDocument { client, uri, .. } = document;
+        let SyncedDocument { session, uri, .. } = document;
+        let client = &session.client;
         let answer = client
-            .answer_when_loaded(QueryScope::File, self.cold_start(&client), || async {
-                let found = requested.locate(&client, &uri).await?;
+            .answer_when_loaded(QueryScope::File, self.cold_start(client), || async {
+                let found = requested.locate(client, &uri).await?;
                 let pos = found.at.position();
                 Ok(json!({
                     "found": found_json(&found),
@@ -190,8 +194,8 @@ impl DaemonState {
     }
 
     async fn rpc_outline(&self, req: &IpcRequest) -> Result<Value> {
-        let SyncedDocument { client, uri, .. } = self.sync_requested_file(req).await?;
-        let symbols = self.document_symbols(&client, &uri).await?;
+        let SyncedDocument { session, uri, .. } = self.sync_requested_file(req).await?;
+        let symbols = self.document_symbols(&session.client, &uri).await?;
         Ok(json!({
             "uri": uri,
             "symbols": symbols.value,

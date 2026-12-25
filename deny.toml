@@ -1,0 +1,49 @@
+# Supply chain policy, checked by `cargo deny check` locally and in CI.
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# Dependencies of every platform with prebuilt binaries.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2024-0384", reason = "`instant` is unmaintained, not vulnerable, and only a dependency of notify 7. Remove this entry when notify is upgraded." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0", # notify
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib", # foldhash
+]
+# Only permissive licenses. BSD-2-Clause is accepted although nothing uses it yet.
+unused-allowed-license = "allow"
+
+[bans]
+# Several versions of windows-sys come from dependencies and cannot be unified here.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 
@@ -380,11 +380,13 @@ pub fn confine_path_in_workspace(
 ) -> Result<PathBuf> {
     let canon_root = fs::canonicalize(workspace_root)?;
     let canon_base = fs::canonicalize(base_dir)?;
-    let candidate = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        canon_base.join(requested)
-    };
+    let candidate = absolute_candidate(requested, base_dir, &canon_base).ok_or_else(|| {
+        FastLspError::SecurityPolicy(format!(
+            "path '{}' is relative to a directory unrelated to workspace root '{}'",
+            requested.display(),
+            normalize_key_path(&canon_root),
+        ))
+    })?;
 
     match fs::canonicalize(&candidate) {
         Ok(canon_target) => {
@@ -399,30 +401,124 @@ pub fn confine_path_in_workspace(
                 )))
             }
         }
-        Err(io_err) => {
-            // Even when the target does not exist on disk, detect and explicitly report
-            // path traversal or out-of-workspace escapes as SecurityPolicy violations.
-            let lexical = lexically_normalize(&candidate);
-            if !is_path_within_root(&lexical, &canon_root) {
-                return Err(FastLspError::SecurityPolicy(format!(
-                    "path '{}' escapes workspace root '{}'",
-                    requested.display(),
-                    normalize_key_path(&canon_root),
-                )));
+        // Never grants access. This only decides whether the caller is told that the file is
+        // missing, or that the path leaves the workspace.
+        Err(io_err) => match resolve_nonexistent_path(&candidate) {
+            Some(resolved) if is_path_within_root(&resolved, &canon_root) => {
+                Err(FastLspError::file_access(requested, io_err))
             }
-            if let Some(parent) = candidate.parent() {
-                if let Ok(canon_parent) = fs::canonicalize(parent) {
-                    if !is_path_within_root(&canon_parent, &canon_root) {
-                        return Err(FastLspError::SecurityPolicy(format!(
-                            "path '{}' escapes workspace root '{}' via symlinked parent",
-                            requested.display(),
-                            normalize_key_path(&canon_root),
-                        )));
-                    }
+            _ => Err(FastLspError::SecurityPolicy(format!(
+                "path '{}' escapes workspace root '{}'",
+                requested.display(),
+                normalize_key_path(&canon_root),
+            ))),
+        },
+    }
+}
+
+/// Makes `requested` absolute like a process in the directory `base_dir` would, or returns
+/// `None` if that takes more than this directory.
+///
+/// Besides `src\a.py`, Windows has two kinds of relative paths, which `Path::join` does not
+/// put below the base: `\a.py` starts at the root of its drive, and `C:a.py` in the current
+/// directory of drive `C:`. The latter must not be left to the operating system, which would
+/// use the directory of this process. The daemon runs in an unrelated one.
+fn absolute_candidate(requested: &Path, base_dir: &Path, canon_base: &Path) -> Option<PathBuf> {
+    let mut components = requested.components();
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else if requested.has_root() {
+        // The canonical path may be on another drive if this one is only a substitute.
+        std::path::absolute(base_dir).ok()?.join(requested)
+    } else if let Some(Component::Prefix(_)) = components.next() {
+        // Every drive has a current directory, and only that of the base is known.
+        if drive_letter(requested)? != drive_letter(&std::path::absolute(base_dir).ok()?)? {
+            return None;
+        }
+        canon_base.join(components.as_path())
+    } else {
+        canon_base.join(requested)
+    };
+    // `C:C:a.py` is still relative.
+    candidate.is_absolute().then_some(candidate)
+}
+
+fn drive_letter(path: &Path) -> Option<u8> {
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                Some(letter.to_ascii_uppercase())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Broken links followed for one path before it is considered a cycle, like in the kernel.
+const MAX_BROKEN_LINKS: usize = 40;
+
+/// Returns where the absolute `path` would be if it existed, or `None` if that is impossible to
+/// tell. This is the case for a cycle of links, for a path or link that depends on the current
+/// directory of the process, and if there are more `..` than directories to leave.
+///
+/// `fs::canonicalize` fails if any part of a path is missing, but the parts that do exist may
+/// still be links, like `/tmp` on macOS. They are resolved from the root down, so that `..`
+/// leads to the parent of a link's target instead of canceling out the link, and a broken link
+/// counts as the place it points to. Only what comes after the last existing entry is taken
+/// literally.
+fn resolve_nonexistent_path(path: &Path) -> Option<PathBuf> {
+    // Unlike other systems, Windows removes `..` before it looks at any link.
+    #[cfg(windows)]
+    let mut remaining = lexically_normalize(path)?;
+    #[cfg(not(windows))]
+    let mut remaining = path.to_path_buf();
+    if !remaining.is_absolute() {
+        return None;
+    }
+
+    let mut resolved = PathBuf::new();
+    let mut broken_links = 0;
+    loop {
+        let mut components = remaining.components();
+        let Some(component) = components.next() else {
+            return Some(resolved);
+        };
+        let mut rest = components.as_path().to_path_buf();
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
                 }
             }
-            Err(FastLspError::Io(io_err))
+            Component::Prefix(_) => {
+                // The target of a link may lack the root as well.
+                if !remaining.has_root() {
+                    return None;
+                }
+                resolved.push(component);
+            }
+            Component::RootDir | Component::Normal(_) => {
+                resolved.push(component);
+                // Pushing a name like `C:a` would replace the whole path. It is recognized as a
+                // prefix above, so this is only a safeguard.
+                if !resolved.is_absolute() {
+                    return None;
+                }
+                if let Ok(existing) = fs::canonicalize(&resolved) {
+                    resolved = existing;
+                } else if let Ok(target) = fs::read_link(&resolved) {
+                    broken_links += 1;
+                    if broken_links > MAX_BROKEN_LINKS {
+                        return None;
+                    }
+                    resolved.pop();
+                    rest = target.join(rest);
+                }
+            }
         }
+        remaining = rest;
     }
 }
 
@@ -462,7 +558,10 @@ fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
-fn lexically_normalize(path: &Path) -> PathBuf {
+/// Removes `.`, `..` and verbatim prefixes from `path` without looking at the file system.
+/// Returns `None` if there is nothing left that a `..` could remove.
+#[cfg(windows)]
+fn lexically_normalize(path: &Path) -> Option<PathBuf> {
     let clean = PathBuf::from(crate::lsp::uri::strip_windows_verbatim_prefix(
         &path.to_string_lossy(),
     ));
@@ -470,15 +569,16 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     for comp in clean.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                _ => return None,
+            },
+            other => out.push(other),
         }
     }
-    out
+    Some(out)
 }
 
 fn normalize_key_path(path: &Path) -> String {
@@ -700,5 +800,297 @@ mod tests {
                 "expected symlink escape to fail with SecurityPolicy, got: {err_link:?}"
             );
         }
+    }
+
+    /// Creates a directory link, or returns false if this system does not permit it.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link).is_ok();
+        // Junctions need no privileges, but only take absolute paths.
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_dir(target, link).is_ok()
+            || std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                // Slashes introduce options.
+                .args([link, target].map(|path| path.to_string_lossy().replace('/', r"\")))
+                .output()
+                .is_ok_and(|output| output.status.success());
+    }
+
+    #[track_caller]
+    fn assert_missing(requested: &Path, root: &Path) {
+        let err = confine_path_to_workspace(requested, root).unwrap_err();
+        assert!(matches!(err, FastLspError::FileNotFound(_)), "{err}");
+    }
+
+    #[track_caller]
+    fn assert_escape(requested: &Path, root: &Path) {
+        let err = confine_path_to_workspace(requested, root).unwrap_err();
+        assert!(matches!(err, FastLspError::SecurityPolicy(_)), "{err}");
+    }
+
+    /// Directory `real/ws` next to `real/outside`, and the link `alias` to `real`, like `/tmp`
+    /// and `/private/tmp` on macOS. The returned paths are `real` and `alias`.
+    fn aliased_workspace(tmp: &Path) -> Option<(PathBuf, PathBuf)> {
+        let real = tmp.join("real");
+        fs::create_dir_all(real.join("ws/shop")).unwrap();
+        fs::create_dir_all(real.join("outside")).unwrap();
+        let alias = tmp.join("alias");
+        link_dir(&real, &alias).then_some((real, alias))
+    }
+
+    #[test]
+    fn missing_files_below_a_linked_root_are_not_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((real, alias)) = aliased_workspace(tmp.path()) else {
+            return;
+        };
+        let canonical = fs::canonicalize(real.join("ws")).unwrap();
+        // The root may be given by either name, and so may the file.
+        for root in [real.join("ws"), alias.join("ws"), canonical.clone()] {
+            for base in [real.join("ws"), alias.join("ws"), canonical.clone()] {
+                assert_missing(&base.join("shop/does-not-exist.py"), &root);
+                assert_missing(&base.join("deep/newdir/does-not-exist.py"), &root);
+                assert_missing(&base.join("../ws/missing.py"), &root);
+                assert_missing(&base.join("missing/../shop/./missing.py"), &root);
+                assert_escape(&base.join("shop/../../outside/does-not-exist.py"), &root);
+                assert_escape(&base.join("missing/../../outside/does-not-exist.py"), &root);
+                assert_escape(&base.join("../ws-other/does-not-exist.py"), &root);
+                assert_escape(&base.join("shop/../../../../etc/nonexistent"), &root);
+            }
+            assert_missing(Path::new("shop/does-not-exist.py"), &root);
+            assert_escape(Path::new("shop/../../outside/does-not-exist.py"), &root);
+        }
+        assert_eq!(
+            resolve_nonexistent_path(&alias.join("ws/deep/newdir/does-not-exist.py")),
+            Some(
+                canonical
+                    .join("deep")
+                    .join("newdir")
+                    .join("does-not-exist.py")
+            )
+        );
+    }
+
+    #[test]
+    fn missing_files_behind_links_out_of_the_workspace_are_escapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((real, alias)) = aliased_workspace(tmp.path()) else {
+            return;
+        };
+        let ws = real.join("ws");
+        fs::create_dir_all(real.join("outside/sub")).unwrap();
+        assert!(link_dir(&real.join("outside/sub"), &ws.join("escape-link")));
+        assert!(link_dir(&ws.join("shop"), &ws.join("inner-link")));
+
+        for base in [ws.clone(), alias.join("ws")] {
+            assert_escape(&base.join("escape-link/does-not-exist.py"), &ws);
+            assert_escape(&base.join("escape-link/deep/does-not-exist.py"), &ws);
+            assert_escape(&base.join("shop/../escape-link/does-not-exist.py"), &ws);
+            assert_escape(&base.join("missing/../escape-link/missing.py"), &ws);
+            assert_missing(&base.join("inner-link/does-not-exist.py"), &ws);
+            assert_escape(&base.join("inner-link/../../outside/missing.py"), &ws);
+
+            // `..` means what it means to the operating system when it opens a file.
+            let behind_link = base.join("escape-link/../does-not-exist.py");
+            if cfg!(windows) {
+                assert_missing(&behind_link, &ws);
+            } else {
+                assert_escape(&behind_link, &ws);
+            }
+        }
+    }
+
+    #[test]
+    fn broken_links_count_as_the_place_they_point_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((real, alias)) = aliased_workspace(tmp.path()) else {
+            return;
+        };
+        let ws = real.join("ws");
+        // Junctions can only be created for a directory that exists.
+        let broken_link = |target: PathBuf, name: &str| {
+            fs::create_dir_all(&target).unwrap();
+            assert!(link_dir(&target, &ws.join(name)));
+            fs::remove_dir(&target).unwrap();
+        };
+        broken_link(alias.join("outside/gone"), "dangling-out");
+        broken_link(alias.join("ws/gone"), "dangling-in");
+
+        for base in [ws.clone(), alias.join("ws")] {
+            assert_escape(&base.join("dangling-out"), &ws);
+            assert_escape(&base.join("dangling-out/missing.py"), &ws);
+            assert_missing(&base.join("dangling-in"), &ws);
+            assert_missing(&base.join("dangling-in/missing.py"), &ws);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_and_circular_links_are_resolved_safely() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("a/b")).unwrap();
+        symlink("../../outside/gone", ws.join("a/out")).unwrap();
+        symlink("../gone", ws.join("a/in")).unwrap();
+        symlink("out", ws.join("a/indirect")).unwrap();
+        symlink("circle-2", ws.join("circle-1")).unwrap();
+        symlink("circle-1", ws.join("circle-2")).unwrap();
+        // Its parent is `a`, not the workspace.
+        symlink("a/b", ws.join("to-b")).unwrap();
+
+        assert_escape(&ws.join("a/out/missing.py"), &ws);
+        assert_escape(&ws.join("a/indirect/missing.py"), &ws);
+        assert_missing(&ws.join("a/in/missing.py"), &ws);
+        assert_eq!(resolve_nonexistent_path(&ws.join("circle-1/x.py")), None);
+        assert_escape(&ws.join("circle-1/x.py"), &ws);
+        assert_missing(&ws.join("to-b/../../missing.py"), &ws);
+        assert_escape(&ws.join("to-b/../../../missing.py"), &ws);
+    }
+
+    #[test]
+    fn paths_that_depend_on_the_current_directory_are_not_resolved() {
+        // All of these name something that exists, seen from the directory of this process.
+        for path in ["", "src", "src/missing.py", "../missing.py", ".."] {
+            assert_eq!(resolve_nonexistent_path(Path::new(path)), None, "{path}");
+        }
+        // There is no parent to go to.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .last()
+            .unwrap();
+        assert!(resolve_nonexistent_path(&root.join("missing.py")).is_some());
+        assert_eq!(resolve_nonexistent_path(&root.join("../missing.py")), None);
+
+        #[cfg(windows)]
+        for path in [
+            r"C:",
+            r"C:src\missing.py",
+            r"C:..\missing.py",
+            r"\missing.py",
+        ] {
+            assert_eq!(resolve_nonexistent_path(Path::new(path)), None, "{path}");
+        }
+    }
+
+    /// The base is always passed explicitly. The current directory of the test process stays
+    /// the repository, and must not have any influence.
+    #[cfg(windows)]
+    #[test]
+    fn drive_and_root_relative_paths_are_resolved_against_the_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("shop")).unwrap();
+        fs::create_dir_all(tmp.path().join("shop")).unwrap();
+        fs::write(ws.join(r"shop\main.py"), "").unwrap();
+        fs::write(tmp.path().join(r"shop\secret.py"), "").unwrap();
+
+        let (drive, below_root) = ws.to_str().unwrap().split_at(2);
+        assert!(drive.ends_with(':') && below_root.starts_with('\\'));
+        let other_drive = if drive.eq_ignore_ascii_case("q:") {
+            "R:"
+        } else {
+            "Q:"
+        };
+        let path = |text: String| PathBuf::from(text);
+
+        for root in [ws.clone(), fs::canonicalize(&ws).unwrap()] {
+            for drive in [drive.to_uppercase(), drive.to_lowercase()] {
+                assert_missing(&path(format!(r"{drive}missing.py")), &root);
+                assert_missing(&path(format!(r"{drive}shop\missing.py")), &root);
+                assert_missing(&path(format!(r"{drive}shop\..\missing.py")), &root);
+                assert_missing(&path(format!(r"{drive}..\ws\shop\missing.py")), &root);
+                // Exists in the directory of this process.
+                assert_missing(&path(format!(r"{drive}src\lib.rs")), &root);
+                // The answer must not depend on whether the file exists.
+                assert_escape(&path(format!(r"{drive}..\shop\missing.py")), &root);
+                assert_escape(&path(format!(r"{drive}..\shop\secret.py")), &root);
+                assert_escape(&path(format!(r"{drive}shop\..\..\shop\missing.py")), &root);
+                assert_escape(&path(format!(r"{drive}{drive}shop\missing.py")), &root);
+                assert_escape(&path(format!(r"shop\{drive}missing.py")), &root);
+            }
+            let main = path(format!(r"{drive}shop\main.py"));
+            assert_eq!(
+                confine_path_to_workspace(&main, &root).unwrap(),
+                fs::canonicalize(ws.join(r"shop\main.py")).unwrap()
+            );
+            let from_shop = |name: &str| {
+                let requested = path(format!("{drive}{name}"));
+                confine_path_in_workspace(&requested, &root.join("shop"), &root)
+            };
+            assert!(from_shop("main.py").is_ok());
+            assert!(matches!(
+                from_shop(r"..\missing.py"),
+                Err(FastLspError::FileNotFound(_))
+            ));
+            assert!(matches!(
+                from_shop(r"..\..\shop\missing.py"),
+                Err(FastLspError::SecurityPolicy(_))
+            ));
+
+            assert_escape(&path(format!(r"{other_drive}missing.py")), &root);
+            assert_escape(&path(format!(r"{other_drive}shop\main.py")), &root);
+
+            assert_missing(&path(format!(r"{below_root}\shop\missing.py")), &root);
+            assert_missing(&path(format!("{below_root}/shop/missing.py")), &root);
+            assert_escape(&path(format!(r"{below_root}\..\shop\missing.py")), &root);
+            assert_escape(&path(format!(r"{below_root}\..\shop\secret.py")), &root);
+            assert_escape(Path::new(r"\fastlsp-missing\missing.py"), &root);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn broken_links_to_drive_relative_paths_are_not_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        for (name, target) in [
+            ("inner", r"..\outside\C:src\missing.py"),
+            ("last", r"..\outside\C:missing.py"),
+            ("first", r"C:src\missing.py"),
+        ] {
+            let link = ws.join(name);
+            // Needs a privilege that not every user has.
+            if let Err(err) = std::os::windows::fs::symlink_file(target, &link) {
+                eprintln!("skipped: {err}");
+                return;
+            }
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+            assert_eq!(resolve_nonexistent_path(&link), None, "{target}");
+            assert_escape(&link, &ws);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_of_missing_files_are_recognized() {
+        for (path, expected) in [
+            (r"C:\ws\a\..\.\b.py", Some(r"C:\ws\b.py")),
+            (r"\\?\C:\ws\a/../../b.py", Some(r"C:\b.py")),
+            (r"\\host\share\a\..\b.py", Some(r"\\host\share\b.py")),
+            (r"\\?\UNC\host\share\a\..\b.py", Some(r"\\host\share\b.py")),
+            (r"C:\ws\..\..\b.py", None),
+            (r"\\?\C:\ws\..\..\b.py", None),
+            (r"\\host\share\a\..\..\b.py", None),
+            (r"\\?\UNC\host\share\a\..\..\b.py", None),
+            (r"C:..\b.py", None),
+            (r"C:a\..\..\b.py", None),
+        ] {
+            let normalized = lexically_normalize(Path::new(path));
+            assert_eq!(normalized.as_deref(), expected.map(Path::new), "{path}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let verbatim = fs::canonicalize(&ws).unwrap();
+        assert_missing(&verbatim.join("missing.py"), &ws);
+        let upper = PathBuf::from(ws.to_string_lossy().to_uppercase());
+        assert_missing(&upper.join("MISSING.PY"), &ws);
+        assert_escape(&upper.join(r"..\MISSING.PY"), &ws);
+        let slashes = format!("{}/../missing.py", verbatim.display());
+        assert_escape(Path::new(&slashes), &ws);
     }
 }

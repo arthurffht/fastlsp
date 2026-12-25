@@ -366,7 +366,7 @@ approval = \"auto\"
         .arg(home)
         .output()
         .expect("run fastlsp install --dry-run");
-    assert!(dry.status.success(), "dry-run failed: {:?}", dry);
+    assert!(dry.status.success(), "dry-run failed: {dry:?}");
     assert_eq!(fs::read_to_string(&codex_cfg).unwrap(), original_toml);
     assert!(!home.join(".codex/config.toml.fastlsp.bak").exists());
     assert!(!home.join(".claude.json.fastlsp.bak").exists());

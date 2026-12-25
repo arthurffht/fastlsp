@@ -8,6 +8,7 @@
 
 // Every suite uses a different subset.
 #![allow(dead_code)]
+#![allow(unsafe_code, reason = "tests signal the processes they started")]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -35,6 +36,12 @@ pub fn run(tests: &[(&'static str, fn())]) -> ExitCode {
     if args.iter().any(|arg| arg == "--stdio") {
         fake_server::run();
         return ExitCode::SUCCESS;
+    }
+    if let [mode, heartbeat] = args.as_slice() {
+        if mode == "--helper" {
+            fake_server::run_helper(Path::new(heartbeat));
+            return ExitCode::SUCCESS;
+        }
     }
     if args.iter().any(|arg| arg == "--list") {
         for (name, _) in tests {
@@ -192,6 +199,13 @@ impl Workspace {
             .lines()
             .filter(|line| *line == method)
             .count()
+    }
+
+    /// Returns true while the helper process of a `starts-helper` server is running.
+    pub fn helper_is_running(&self) -> bool {
+        let beats = self.state("heartbeat").len();
+        std::thread::sleep(Duration::from_millis(500));
+        self.state("heartbeat").len() > beats
     }
 
     /// Asserts how often `method` was received, after waiting for the server to get there.
@@ -414,6 +428,20 @@ pub fn kill_process(pid: u32) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
+/// Kills `pid` but none of its child processes, like a crash.
+pub fn crash_process(pid: u32) {
+    #[cfg(windows)]
+    {
+        let killed = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output()
+            .expect("run taskkill");
+        assert!(killed.status.success(), "{killed:?}");
+    }
+    #[cfg(unix)]
+    kill_process(pid);
+}
+
 // --- Fake language server ----------------------------------------------------
 
 pub mod fake_server {
@@ -458,6 +486,27 @@ pub mod fake_server {
         }
         if server.behavior == "ignores-eof" {
             std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// Child process of a `starts-helper` server. Reports as long as it is alive, and cannot be
+    /// ended by asking for it.
+    pub fn run_helper(heartbeat: &Path) {
+        #[cfg(unix)]
+        // SAFETY: ignores a signal, without a handler that could do anything wrong.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(heartbeat)
+                .expect("open heartbeat");
+            file.write_all(b".").expect("write heartbeat");
+            drop(file);
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -510,6 +559,18 @@ pub mod fake_server {
                         .expect("write pid");
                     if self.behavior == "slow-start" {
                         self.await_signal("finish-start");
+                    }
+                    if self.behavior == "starts-helper" {
+                        let this = std::env::current_exe().expect("test binary path");
+                        let mut helper = Command::new(this)
+                            .arg("--helper")
+                            .arg(self.state.join("heartbeat"))
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .expect("start helper");
+                        std::thread::spawn(move || helper.wait());
                     }
                     self.instance = fs::read_to_string(self.state.join("received"))
                         .expect("read message log")
@@ -733,6 +794,33 @@ pub mod fake_server {
                     });
                 }
                 "delayed" => publish(uri, version, "version 1"),
+                // Like Pyright: publishes what it knew before under the new version, and only
+                // then announces that it is not done.
+                "analyzes-in-slices" => {
+                    let version = version.unwrap_or_default();
+                    publish(uri, Some(version), &format!("stale version {version}"));
+                    send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": "progress",
+                        "method": "window/workDoneProgress/create",
+                        "params": { "token": "analysis" }
+                    }));
+                    let uri = uri.to_string();
+                    let is_stuck = self.state.join("stuck").exists();
+                    std::thread::spawn(move || {
+                        let progress = |kind: &str| {
+                            let value = json!({ "kind": kind, "title": "" });
+                            notify("$/progress", json!({ "token": "analysis", "value": value }));
+                        };
+                        std::thread::sleep(Duration::from_millis(20));
+                        progress("begin");
+                        if !is_stuck {
+                            std::thread::sleep(PUSH_DELAY);
+                            publish(&uri, Some(version), &format!("version {version}"));
+                            progress("end");
+                        }
+                    });
+                }
                 _ => publish(
                     uri,
                     version,

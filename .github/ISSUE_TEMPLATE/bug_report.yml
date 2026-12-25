@@ -39,8 +39,35 @@ body:
         - Windows (ARM64)
     validations:
       required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: Language server
+      options:
+        - vtsls
+        - typescript-language-server
+        - basedpyright
+        - pyright
+        - rust-analyzer
+        - gopls
+        - Other or custom
+        - Not related to a language server
+    validations:
+      required: true
+  - type: input
+    id: server_version
+    attributes:
+      label: Language server version
+      placeholder: "e.g. rust-analyzer 1.100.1"
   - type: textarea
     id: doctor
     attributes:
       label: Output of `fastlsp doctor`
+      description: It contains paths of your machine. Remove what you do not want to share.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from the log directory that `fastlsp doctor` prints. Remove private paths first.
       render: shell

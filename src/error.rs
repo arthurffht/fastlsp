@@ -1,13 +1,27 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
+
+use crate::lsp::uri::strip_verbatim_prefixes;
 
 /// Unified error type for `fastlsp` core subsystems.
 #[derive(Debug, Error)]
 pub enum FastLspError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("file not found: {}", .0.display())]
+    FileNotFound(PathBuf),
+
+    #[error("cannot access {}: {source}", path.display())]
+    FileAccess {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error("not a UTF-8 text file: {}", .0.display())]
+    NotText(PathBuf),
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -46,10 +60,12 @@ pub enum FastLspError {
     #[error("unsupported language for path: {0}")]
     LanguageUnsupported(String),
 
-    #[error("no language server binary found for {language}; tried: {}", tried.join(", "))]
+    #[error("no language server binary found for {language}; tried: {}; install one with: {install_hint}", tried.join(", "))]
     ServerNotFound {
         language: String,
         tried: Vec<String>,
+        /// Command that installs a suitable server.
+        install_hint: String,
     },
 
     #[error("LSP server error ({code}): {message}")]
@@ -63,7 +79,7 @@ pub enum FastLspError {
     Timeout(String),
 
     /// The daemon received the request and reported a failure.
-    #[error("daemon error ({code}): {message}")]
+    #[error("{message}")]
     DaemonRpc { code: i32, message: String },
 
     /// Starting a session failed. Shared by all requests that were waiting for it.
@@ -79,6 +95,24 @@ pub enum FastLspError {
 
     #[error("{0}")]
     Update(String),
+}
+
+impl FastLspError {
+    /// Describes a failed access to `path`, which the operating system leaves out.
+    pub fn file_access(path: &Path, source: std::io::Error) -> Self {
+        let path = path.to_path_buf();
+        if source.kind() == std::io::ErrorKind::NotFound {
+            Self::FileNotFound(path)
+        } else {
+            Self::FileAccess { path, source }
+        }
+    }
+
+    /// Returns the message to show to users. Canonical Windows paths start with `\\?\`, which
+    /// is of no use to them and which many programs do not accept.
+    pub fn user_message(&self) -> String {
+        strip_verbatim_prefixes(&self.to_string())
+    }
 }
 
 /// Failure inside the daemon or while talking to it.
@@ -121,3 +155,40 @@ pub enum DaemonError {
 }
 
 pub type Result<T> = std::result::Result<T, FastLspError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn messages_for_users_are_free_of_internals() {
+        let daemon = FastLspError::DaemonRpc {
+            code: -32000,
+            message: r"file not found: \\?\C:\repo\a.py".to_string(),
+        };
+        assert_eq!(daemon.user_message(), r"file not found: C:\repo\a.py");
+        let missing = FastLspError::ServerNotFound {
+            language: "go".to_string(),
+            tried: vec!["gopls".to_string()],
+            install_hint: "go install golang.org/x/tools/gopls@latest".to_string(),
+        };
+        assert_eq!(
+            missing.user_message(),
+            "no language server binary found for go; tried: gopls; \
+             install one with: go install golang.org/x/tools/gopls@latest"
+        );
+    }
+
+    #[test]
+    fn failed_file_accesses_name_the_file() {
+        let path = Path::new("src/gone.rs");
+        let message =
+            |kind| FastLspError::file_access(path, Error::new(kind, "reason")).to_string();
+        assert_eq!(message(ErrorKind::NotFound), "file not found: src/gone.rs");
+        assert_eq!(
+            message(ErrorKind::PermissionDenied),
+            "cannot access src/gone.rs: reason"
+        );
+    }
+}

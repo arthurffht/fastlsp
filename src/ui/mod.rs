@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use crate::daemon::client::query_daemon_status_if_running;
 use crate::daemon::registry::{detect_installed_servers, resolve_in_path, ServerDetection};
 use crate::error::Result;
-use crate::ipc::{ipc_endpoint_display, process_rss_bytes};
+use crate::ipc::{ipc_endpoint_display, measure_rss_bytes};
 use crate::stats::{load_default_ledger, reset_default_ledger, StatsLedger};
 use crate::update::{is_newer, passive_latest_version};
 
@@ -397,9 +397,8 @@ fn open_dashboard_best_effort(url: &str, force_browser: bool) {
 }
 
 async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> std::io::Result<()> {
-    let raw_request = match read_http_head(&mut stream).await {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) | Err(_) => return Ok(()),
+    let Ok(Some(raw_request)) = read_http_head(&mut stream).await else {
+        return Ok(());
     };
 
     let Some(req) = parse_http_request(&raw_request) else {
@@ -501,7 +500,7 @@ async fn handle_http_connection(mut stream: TcpStream, ctx: Arc<UiContext>) -> s
                     .await?;
                 }
                 Err(err) => {
-                    let payload = json!({ "error": err.to_string() }).to_string();
+                    let payload = json!({ "error": err.user_message() }).to_string();
                     write_http_response(
                         &mut stream,
                         "500 Internal Server Error",
@@ -544,10 +543,11 @@ async fn build_status_response(ctx: &UiContext) -> UiStatusResponse {
         Some(st) => {
             let pid = st.get("pid").and_then(Value::as_u64).map(|v| v as u32);
             let uptime_secs = st.get("uptime_secs").and_then(Value::as_u64);
-            let daemon_rss_bytes = st
-                .get("rss_bytes")
-                .and_then(Value::as_u64)
-                .or_else(|| pid.and_then(process_rss_bytes));
+            let reported_rss = st.get("rss_bytes").and_then(Value::as_u64);
+            let daemon_rss_bytes = match (reported_rss, pid) {
+                (None, Some(pid)) => measure_rss_bytes(pid).await,
+                _ => reported_rss,
+            };
             let daemon_rss_mb = daemon_rss_bytes.map(bytes_to_mb_rounded);
             let ipc_endpoint = st
                 .get("ipc_endpoint")
@@ -768,6 +768,8 @@ async fn write_http_response(
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Content-Security-Policy: frame-ancestors 'none'\r\n\
          Connection: close\r\n\
          \r\n",
         body.len()
@@ -931,6 +933,9 @@ mod tests {
                 "expected 200 for Host {host}, got: {root_resp}"
             );
             assert!(root_resp.contains("text/html; charset=utf-8"));
+            // No other page may frame the dashboard and trick someone into a reset.
+            assert!(root_resp.contains("\r\nX-Frame-Options: DENY\r\n"));
+            assert!(root_resp.contains("\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"));
             assert!(root_resp.contains("fastlsp"));
         }
 
@@ -1102,5 +1107,55 @@ mod tests {
         let html = render_dashboard_html();
         assert!(html.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
         assert!(!html.contains("__FASTLSP_VERSION__"));
+    }
+
+    #[test]
+    fn dashboard_html_is_self_contained_and_carries_the_brand_mark() {
+        let html = render_dashboard_html();
+        // The page has to work offline, so it may not load anything from another host. The
+        // only absolute URLs are the SVG namespace and the link in the copied summary.
+        for loader in [
+            "src=",
+            "@import",
+            "url(",
+            "<link rel=\"stylesheet\"",
+            "//fonts.",
+        ] {
+            assert!(
+                !html.contains(loader),
+                "dashboard loads a resource: {loader}"
+            );
+        }
+        let absolute = html.matches("http://").count() + html.matches("https://").count();
+        assert_eq!(absolute, 2);
+
+        // Header and favicon both use the five polygons of `assets/fastlsp.svg`.
+        for (points, color) in [
+            (
+                "14.00,58.00 7.00,36.00 23.00,14.00 25.50,25.00 21.00,58.00",
+                "E53500",
+            ),
+            (
+                "24.00,58.00 28.50,19.00 40.00,3.00 45.00,27.00 39.50,58.00",
+                "FF9100",
+            ),
+            (
+                "24.00,58.00 28.50,19.00 40.00,3.00 36.50,32.00 32.50,58.00",
+                "FF4D00",
+            ),
+            (
+                "42.50,58.00 47.50,29.00 56.50,19.00 54.50,40.00 49.50,58.00",
+                "FFBD00",
+            ),
+            (
+                "28.00,58.00 31.00,39.00 39.50,26.00 41.20,40.00 36.50,58.00",
+                "FFF5D6",
+            ),
+        ] {
+            assert!(html.contains(&format!("<polygon points=\"{points}\" fill=\"#{color}\"/>")));
+            assert!(html.contains(&format!(
+                "%3Cpolygon points='{points}' fill='%23{color}'/%3E"
+            )));
+        }
     }
 }

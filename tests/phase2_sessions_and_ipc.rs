@@ -5,7 +5,7 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{ChildStdin, ChildStdout, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "mcp_reuses_its_connection_and_reconnects_after_a_restart",
         mcp_reuses_its_connection_and_reconnects_after_a_restart,
+    ),
+    (
+        "mcp_keeps_answering_while_a_tool_call_runs",
+        mcp_keeps_answering_while_a_tool_call_runs,
     ),
     (
         "rejected_request_is_not_sent_twice",
@@ -408,6 +412,44 @@ fn mcp_reuses_its_connection_and_reconnects_after_a_restart() {
     assert_eq!(ledger["by_tool"]["check"]["calls"], 5);
 }
 
+fn mcp_keeps_answering_while_a_tool_call_runs() {
+    let workspace = Workspace::new("slow-symbols");
+    workspace.write("main.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let mut mcp = Mcp::start(&cli);
+    let outline = json!({ "name": "outline", "arguments": { "file": "main.ts" } });
+
+    mcp.send(json!({ "id": "slow", "method": "tools/call", "params": outline }));
+    mcp.send(json!({ "id": "cancelled", "method": "tools/call", "params": outline }));
+    wait_until("server to work on the outline", || {
+        workspace.count("textDocument/documentSymbol") >= 1
+    });
+    // The server is stuck until the signal below, so these would hang if they had to wait.
+    let started = Instant::now();
+    mcp.send(json!({ "id": 2, "method": "ping" }));
+    assert_eq!(mcp.receive()["id"], 2);
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    mcp.send(json!({
+        "method": "notifications/cancelled",
+        "params": { "requestId": "cancelled" }
+    }));
+    mcp.send(json!({ "id": 3, "method": "ping" }));
+    assert_eq!(mcp.receive()["id"], 3);
+
+    // Closing the input neither loses the pending response nor keeps the process alive.
+    drop(mcp.stdin.take());
+    std::thread::sleep(Duration::from_millis(200));
+    workspace.signal("finish-symbols");
+    let response = mcp.receive();
+    assert_eq!(response["id"], "slow");
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let mut rest = String::new();
+    mcp.stdout.read_to_string(&mut rest).expect("read the rest");
+    assert_eq!(rest, "");
+    mcp.finish();
+}
+
 fn rejected_request_is_not_sent_twice() {
     let workspace = Workspace::new("echo");
     workspace.write("main.ts", "export const a = 1;\n");
@@ -424,7 +466,7 @@ fn rejected_request_is_not_sent_twice() {
 /// `fastlsp mcp` child process driven over its standard streams.
 struct Mcp {
     child: std::process::Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -436,23 +478,31 @@ impl Mcp {
             .spawn()
             .expect("spawn fastlsp mcp");
         Self {
-            stdin: child.stdin.take().expect("stdin"),
+            stdin: child.stdin.take(),
             stdout: BufReader::new(child.stdout.take().expect("stdout")),
             child,
         }
     }
 
+    fn send(&mut self, mut message: Value) {
+        message["jsonrpc"] = json!("2.0");
+        let stdin = self.stdin.as_mut().expect("open stdin");
+        writeln!(stdin, "{message}").expect("send message");
+    }
+
+    fn receive(&mut self) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).expect("read response");
+        serde_json::from_str(&line).expect("JSON response")
+    }
+
     fn expect_check(&mut self, diagnostic: &str) {
-        let call = json!({
-            "jsonrpc": "2.0",
+        self.send(json!({
             "id": 1,
             "method": "tools/call",
             "params": { "name": "check", "arguments": { "path": "main.ts" } }
-        });
-        writeln!(self.stdin, "{call}").expect("send call");
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).expect("read response");
-        let response: Value = serde_json::from_str(&line).expect("JSON response");
+        }));
+        let response = self.receive();
         let text = response["result"]["content"][0]["text"].to_string();
         assert!(text.contains(diagnostic), "{response}");
     }

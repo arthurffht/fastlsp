@@ -1,7 +1,9 @@
 //! A single language server session and how it is started.
 
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -31,9 +33,41 @@ pub(super) struct WorkspaceSession {
     /// Held while sending document notifications, so concurrent requests cannot reorder
     /// them or observe a version before the server has received it.
     pub(super) documents: AsyncMutex<DocumentSyncState>,
+    /// Number of [`SessionLease`]s.
+    leases: AtomicUsize,
+}
+
+/// Use of a session by one request. The session is not evicted until all of them are dropped.
+pub(super) struct SessionLease(Arc<WorkspaceSession>);
+
+impl SessionLease {
+    /// Must only be called for a session in the pool while holding the lock of the pool.
+    pub(super) fn new(session: &Arc<WorkspaceSession>) -> Self {
+        session.leases.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(session))
+    }
+}
+
+impl Deref for SessionLease {
+    type Target = WorkspaceSession;
+
+    fn deref(&self) -> &WorkspaceSession {
+        &self.0
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        self.0.leases.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl WorkspaceSession {
+    /// Returns true while any request is using this session.
+    pub(super) fn is_in_use(&self) -> bool {
+        self.leases.load(Ordering::SeqCst) > 0
+    }
+
     /// Returns why this session can no longer be used, if that is the case.
     pub(super) fn stale_reason(&self) -> Option<String> {
         // Never serve results cached by a process that no longer exists.
@@ -138,16 +172,6 @@ impl DaemonState {
         )
         .await?;
 
-        #[cfg(windows)]
-        if let (Some(job), Some(pid)) = (&self.job_object, client.child_pid()) {
-            if let Err(err) = job.assign_pid(pid) {
-                self.logger.warn(
-                    "daemon:job",
-                    &format!("failed to assign child PID {pid} to Win32 Job Object: {err}"),
-                );
-            }
-        }
-
         Ok(WorkspaceSession {
             client: Arc::new(client),
             preset_id: resolved.preset_id,
@@ -157,6 +181,7 @@ impl DaemonState {
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(
                 self.config.max_open_documents,
             )),
+            leases: AtomicUsize::new(0),
         })
     }
 }

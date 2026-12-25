@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::OnceCell;
 
-use super::session::WorkspaceSession;
+use super::session::{SessionLease, WorkspaceSession};
 use super::{lock, DaemonState};
 use crate::daemon::root::WorkspaceKey;
 use crate::error::{DaemonError, FastLspError, Result};
@@ -26,28 +26,29 @@ impl<K: Eq + std::hash::Hash + Clone> WorkspaceLru<K> {
         }
     }
 
-    /// Marks `key` as recently used at `now`. If inserting `key` exceeds `max_entries`,
-    /// evicts and returns the least-recently-used key.
-    pub fn touch(&mut self, key: K, now: Instant) -> Option<K> {
-        if let Some(slot) = self.last_used.get_mut(&key) {
-            *slot = now;
-            return None;
-        }
-
-        let evicted = if self.last_used.len() >= self.max_entries {
-            self.last_used
-                .iter()
-                .min_by_key(|(_, ts)| **ts)
-                .map(|(k, _)| k.clone())
-        } else {
-            None
-        };
-
-        if let Some(ref old_key) = evicted {
-            self.last_used.remove(old_key);
-        }
-
+    /// Marks `key` as recently used at `now`.
+    pub fn touch(&mut self, key: K, now: Instant) {
         self.last_used.insert(key, now);
+    }
+
+    /// Removes and returns the least recently used keys above `max_entries`, passing over
+    /// those that are `busy`. If there are too many of these, the limit stays exceeded.
+    pub fn evict_excess(&mut self, busy: impl Fn(&K) -> bool) -> Vec<K> {
+        let excess = self.last_used.len().saturating_sub(self.max_entries);
+        if excess == 0 {
+            return Vec::new();
+        }
+        let mut idle: Vec<(Instant, K)> = self
+            .last_used
+            .iter()
+            .filter(|(key, _)| !busy(key))
+            .map(|(key, at)| (*at, key.clone()))
+            .collect();
+        idle.sort_by_key(|(at, _)| *at);
+        let evicted: Vec<K> = idle.into_iter().take(excess).map(|(_, key)| key).collect();
+        for key in &evicted {
+            self.last_used.remove(key);
+        }
         evicted
     }
 
@@ -55,18 +56,13 @@ impl<K: Eq + std::hash::Hash + Clone> WorkspaceLru<K> {
         self.last_used.remove(key);
     }
 
-    /// Removes and returns all keys idle for at least `ttl`.
-    pub fn evict_idle(&mut self, now: Instant, ttl: Duration) -> Vec<K> {
+    /// Removes and returns all keys not used for at least `ttl`, passing over `busy` ones.
+    pub fn evict_idle(&mut self, now: Instant, ttl: Duration, busy: impl Fn(&K) -> bool) -> Vec<K> {
         let expired: Vec<K> = self
             .last_used
             .iter()
-            .filter_map(|(k, ts)| {
-                if now.saturating_duration_since(*ts) >= ttl {
-                    Some(k.clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|(key, at)| now.saturating_duration_since(**at) >= ttl && !busy(key))
+            .map(|(key, _)| key.clone())
             .collect();
 
         for key in &expired {
@@ -95,6 +91,13 @@ fn ready_session(slot: &SessionSlot) -> Option<&Arc<WorkspaceSession>> {
     slot.get().and_then(|outcome| outcome.as_ref().ok())
 }
 
+fn is_in_use(slots: &HashMap<WorkspaceKey, Arc<SessionSlot>>, key: &WorkspaceKey) -> bool {
+    slots
+        .get(key)
+        .and_then(|slot| ready_session(slot))
+        .is_some_and(|session| session.is_in_use())
+}
+
 /// Bookkeeping of all sessions. Its lock only guards lookups and is never held while
 /// waiting for a language server or the disk.
 pub(super) struct SessionPool {
@@ -117,6 +120,33 @@ impl SessionPool {
     pub(super) fn remove(&mut self, key: &WorkspaceKey) -> Option<Arc<WorkspaceSession>> {
         self.lru.remove(key);
         ready_session(&*self.slots.remove(key)?).cloned()
+    }
+
+    /// Removes the least recently used sessions above the limit, except those in use.
+    pub(super) fn evict_excess(&mut self) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+        let slots = &self.slots;
+        let keys = self.lru.evict_excess(|key| is_in_use(slots, key));
+        self.remove_all(keys)
+    }
+
+    /// Removes the sessions that were not used for `ttl`, except those still in use.
+    pub(super) fn evict_idle(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+    ) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+        let slots = &self.slots;
+        let keys = self.lru.evict_idle(now, ttl, |key| is_in_use(slots, key));
+        self.remove_all(keys)
+    }
+
+    fn remove_all(
+        &mut self,
+        keys: Vec<WorkspaceKey>,
+    ) -> Vec<(WorkspaceKey, Arc<WorkspaceSession>)> {
+        keys.into_iter()
+            .filter_map(|key| self.remove(&key).map(|session| (key, session)))
+            .collect()
     }
 
     /// Returns true while `slot` has not been removed or replaced.
@@ -187,7 +217,7 @@ impl DaemonState {
         &self,
         key: &WorkspaceKey,
         client_path: Option<&str>,
-    ) -> Result<Arc<WorkspaceSession>> {
+    ) -> Result<SessionLease> {
         loop {
             let slot = {
                 let mut pool = lock(&self.pool);
@@ -239,7 +269,7 @@ impl DaemonState {
                 continue;
             }
 
-            let evicted = {
+            let (lease, evicted) = {
                 let mut pool = lock(&self.pool);
                 if !pool.is_current(key, &slot) {
                     drop(pool);
@@ -250,11 +280,13 @@ impl DaemonState {
                     }
                     continue;
                 }
-                pool.lru
-                    .touch(key.clone(), Instant::now())
-                    .and_then(|key| pool.remove(&key).map(|session| (key, session)))
+                // Leases are only created under the lock of the pool, so a session found unused
+                // there can be evicted safely.
+                let lease = SessionLease::new(session);
+                pool.lru.touch(key.clone(), Instant::now());
+                (lease, pool.evict_excess())
             };
-            if let Some((evicted_key, evicted_session)) = evicted {
+            for (evicted_key, evicted_session) in evicted {
                 self.logger.info(
                     "daemon:lru",
                     &format!(
@@ -265,7 +297,7 @@ impl DaemonState {
                 );
                 retire_sessions([evicted_session]);
             }
-            return Ok(Arc::clone(session));
+            return Ok(lease);
         }
     }
 
@@ -279,8 +311,9 @@ impl DaemonState {
         current
     }
 
-    /// Removes `session` from the pool. Returns false if it had already been removed.
-    pub(super) fn remove_session(
+    /// Removes `session` from the pool unless a request is using it. Returns false if it is
+    /// still there or had already been removed.
+    pub(super) fn remove_unused_session(
         &self,
         key: &WorkspaceKey,
         session: &Arc<WorkspaceSession>,
@@ -291,36 +324,57 @@ impl DaemonState {
             .get(key)
             .and_then(|slot| ready_session(slot))
             .is_some_and(|current| Arc::ptr_eq(current, session));
-        if current {
+        let removed = current && !session.is_in_use();
+        if removed {
             pool.remove(key);
         }
-        current
+        removed
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::server::{DEFAULT_IDLE_TTL, DEFAULT_MAX_WORKSPACES};
+    use crate::daemon::server::DEFAULT_IDLE_TTL;
 
     #[test]
     fn workspace_lru_evicts_least_recently_used_above_capacity() {
-        let mut lru = WorkspaceLru::new(DEFAULT_MAX_WORKSPACES);
+        let mut lru = WorkspaceLru::new(3);
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
         let t2 = t0 + Duration::from_secs(2);
         let t3 = t0 + Duration::from_secs(3);
         let t4 = t0 + Duration::from_secs(4);
 
-        assert!(lru.touch("ws-a", t0).is_none());
-        assert!(lru.touch("ws-b", t1).is_none());
-        assert!(lru.touch("ws-c", t2).is_none());
+        lru.touch("ws-a", t0);
+        lru.touch("ws-b", t1);
+        lru.touch("ws-c", t2);
         // Refresh ws-a so ws-b becomes the oldest
-        assert!(lru.touch("ws-a", t3).is_none());
+        lru.touch("ws-a", t3);
+        assert!(lru.evict_excess(|_| false).is_empty());
 
-        let evicted = lru.touch("ws-d", t4);
-        assert_eq!(evicted, Some("ws-b"));
+        lru.touch("ws-d", t4);
+        assert_eq!(lru.evict_excess(|_| false), ["ws-b"]);
         assert_eq!(lru.len(), 3);
+    }
+
+    #[test]
+    fn workspace_lru_never_evicts_busy_entries() {
+        let mut lru = WorkspaceLru::new(1);
+        let t0 = Instant::now();
+        for (offset, key) in ["a", "b", "c"].into_iter().enumerate() {
+            lru.touch(key, t0 + Duration::from_secs(offset as u64));
+        }
+        // The oldest one is in use, so the next oldest has to go.
+        assert_eq!(lru.evict_excess(|key| *key != "b"), ["b"]);
+        assert!(lru.evict_excess(|_| true).is_empty());
+        assert_eq!(lru.len(), 2, "the limit is exceeded until one is free");
+        let later = t0 + DEFAULT_IDLE_TTL + Duration::from_secs(10);
+        assert_eq!(
+            lru.evict_idle(later, DEFAULT_IDLE_TTL, |key| *key == "a"),
+            ["c"]
+        );
+        assert_eq!(lru.evict_idle(later, DEFAULT_IDLE_TTL, |_| false), ["a"]);
     }
 
     #[test]
@@ -333,7 +387,7 @@ mod tests {
         lru.touch("old-ws", t0);
         lru.touch("fresh-ws", t1);
 
-        let expired = lru.evict_idle(t2, DEFAULT_IDLE_TTL);
+        let expired = lru.evict_idle(t2, DEFAULT_IDLE_TTL, |_| false);
         assert_eq!(expired, vec!["old-ws"]);
         assert_eq!(lru.len(), 1);
     }

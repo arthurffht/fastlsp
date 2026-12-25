@@ -13,6 +13,16 @@ pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
     }
 }
 
+/// Formats `path` for users, who do not expect the prefix of canonical Windows paths.
+pub fn display_path(path: &Path) -> String {
+    strip_windows_verbatim_prefix(&path.to_string_lossy())
+}
+
+/// Removes the prefixes that [`strip_windows_verbatim_prefix`] strips from every path in `text`.
+pub fn strip_verbatim_prefixes(text: &str) -> String {
+    text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
+}
+
 /// Converts a filesystem path into a canonical `file://` URI.
 ///
 /// Guarantees:
@@ -216,6 +226,27 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_displayed_without_verbatim_prefixes() {
+        for (path, expected) in [
+            (r"\\?\C:\repo\app", r"C:\repo\app"),
+            (r"\\?\UNC\host\share\app", r"\\host\share\app"),
+            (r"C:\repo\app", r"C:\repo\app"),
+            ("/repo/app", "/repo/app"),
+        ] {
+            assert_eq!(display_path(Path::new(path)), expected);
+        }
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_removed_anywhere_in_a_message() {
+        assert_eq!(
+            strip_verbatim_prefixes(r"'\\?\C:\a b.rs' is outside \\?\UNC\host\share"),
+            r"'C:\a b.rs' is outside \\host\share"
+        );
+        assert_eq!(strip_verbatim_prefixes("/repo/a.rs"), "/repo/a.rs");
+    }
 
     #[test]
     fn windows_verbatim_and_drive_casing_normalized() {

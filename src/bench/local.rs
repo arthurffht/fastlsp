@@ -13,7 +13,7 @@ use crate::daemon::registry::{
 };
 use crate::daemon::root::Language;
 use crate::error::Result;
-use crate::ipc::process_rss_bytes;
+use crate::ipc::measure_rss_bytes;
 use crate::mcp::stdio::mcp_tools_schema_stats;
 use crate::tools::check::execute_check;
 use crate::tools::ToolBackend;
@@ -139,10 +139,11 @@ pub async fn run_local_bench(cwd: &Path) -> Result<BenchReport> {
     {
         Some(st) => {
             let d_pid = st.get("pid").and_then(Value::as_u64).map(|p| p as u32);
-            let d_rss = st
-                .get("rss_bytes")
-                .and_then(Value::as_u64)
-                .or_else(|| d_pid.and_then(process_rss_bytes));
+            let reported = st.get("rss_bytes").and_then(Value::as_u64);
+            let d_rss = match (reported, d_pid) {
+                (None, Some(pid)) => measure_rss_bytes(pid).await,
+                _ => reported,
+            };
             let child_rss_sum: u64 = st
                 .get("active_workspaces")
                 .and_then(Value::as_array)
@@ -287,7 +288,7 @@ pub fn format_bench_table(report: &BenchReport) -> String {
     ));
     lines.push(sep.clone());
     for (k, v) in rows {
-        lines.push(format!("| {:<label_width$} | {:<val_width$} |", k, v));
+        lines.push(format!("| {k:<label_width$} | {v:<val_width$} |"));
     }
     lines.push(sep);
     lines.join("\n")

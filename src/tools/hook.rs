@@ -143,6 +143,7 @@ mod tests {
             truncated_count: 0,
             overflow_notice: None,
             indexing: false,
+            skipped_files: 0,
         };
 
         let out = format_hook_error_block(
@@ -178,6 +179,7 @@ mod tests {
             truncated_count: 0,
             overflow_notice: None,
             indexing: false,
+            skipped_files: 0,
         };
 
         let out = format_hook_error_block(

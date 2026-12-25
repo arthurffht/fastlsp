@@ -1,13 +1,18 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
+use tokio::task::{spawn_blocking, AbortHandle, Id, JoinSet};
+use tokio::time::timeout;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::error::Result;
 use crate::stats::{detect_client, record_for_client};
-use crate::tools::check::{execute_check, format_check_text, resolve_check_target};
+use crate::tools::check::{execute_check_on, format_check_text, resolve_check_target};
 use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::impact::{execute_impact, format_impact_text, ImpactOptions};
 use crate::tools::outline::{execute_outline, format_outline_text};
@@ -22,6 +27,13 @@ pub const MAX_MCP_SCHEMA_CHARS: usize = 1_600;
 
 /// Hard estimated token cap on the serialized 4-tool MCP `tools/list` schema payload.
 pub const MAX_MCP_SCHEMA_TOKENS: usize = 400;
+
+/// Tool calls that run at the same time.
+const MAX_CONCURRENT_CALLS: usize = 16;
+
+/// How long tool calls may continue after the client closed its end. Longer than any call
+/// takes with default settings, so that input from a pipe is always answered.
+const DRAIN_LIMIT: Duration = Duration::from_secs(120);
 
 /// Exact metrics of the serialized 4-tool MCP `tools/list` schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +136,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
 
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    let backend = ToolBackend::persistent(logger.clone());
+    let backend = Arc::new(ToolBackend::persistent(logger.clone()));
 
     let run_res = serve_mcp_loop(stdin, stdout, &backend, &logger).await;
     backend.shutdown().await;
@@ -134,20 +146,25 @@ pub async fn run_mcp_stdio() -> Result<()> {
             "mcp:stdio",
             &format!("stdio loop terminated with error: {err}"),
         );
-    } else {
-        logger.info("mcp:stdio", "fastlsp mcp exited cleanly");
+        // Never bubble an error to main() where it would print to stderr. Returning is no option
+        // either: the runtime would wait for the pending read of stdin, which ends only when the
+        // client closes it.
+        std::process::exit(0);
     }
-
-    // Never bubble an error to main() where it would print to stderr.
+    logger.info("mcp:stdio", "fastlsp mcp exited cleanly");
     Ok(())
 }
 
 /// Core newline-delimited JSON-RPC 2.0 loop, parameterized over async I/O streams
 /// so unit tests can exercise protocol behavior directly in memory.
+///
+/// Tool calls run as tasks, so a slow one does not delay the messages after it. Everything else
+/// is answered right away and in order. Only this loop writes to `writer`, one complete line at
+/// a time. At the end of the input, it waits for the remaining calls up to [`DRAIN_LIMIT`].
 pub async fn serve_mcp_loop<R, W>(
     mut reader: R,
     mut writer: W,
-    backend: &ToolBackend,
+    backend: &Arc<ToolBackend>,
     logger: &FileLogger,
 ) -> Result<()>
 where
@@ -155,42 +172,152 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut client = String::new();
-    let mut line = String::new();
+    let mut calls = ToolCalls::new(Arc::clone(backend), logger.clone());
+    let mut line = Vec::new();
     loop {
-        line.clear();
-        let bytes_read = reader.read_line(&mut line).await?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_jsonrpc_message(msg, &mut client, backend, logger).await,
-            Err(err) => {
-                logger.warn("mcp:parse", &format!("invalid JSON-RPC line: {err}"));
-                Some(jsonrpc_error(Value::Null, -32700, "Parse error"))
+        tokio::select! {
+            // When a call finishes first, the next turn reads the rest of the line into `line`.
+            read = reader.read_until(b'\n', &mut line) => {
+                read?;
+                let at_end = line.last() != Some(&b'\n');
+                if let Some(response) = handle_line(&line, &mut client, &mut calls, logger) {
+                    write_message(&mut writer, &response).await?;
+                }
+                line.clear();
+                if at_end {
+                    break;
+                }
             }
-        };
-
-        if let Some(resp) = response {
-            let mut serialized = serde_json::to_string(&resp)?;
-            serialized.push('\n');
-            writer.write_all(serialized.as_bytes()).await?;
-            writer.flush().await?;
+            Some(response) = calls.next(), if !calls.is_empty() => {
+                if let Some(response) = response {
+                    write_message(&mut writer, &response).await?;
+                }
+            }
         }
     }
 
+    let drain = async {
+        while let Some(response) = calls.next().await {
+            if let Some(response) = response {
+                write_message(&mut writer, &response).await?;
+            }
+        }
+        Ok(())
+    };
+    // Dropping the calls cancels the ones that are still running.
+    timeout(DRAIN_LIMIT, drain).await.unwrap_or_else(|_| {
+        logger.warn("mcp:stdio", "cancelled tool calls after the end of input");
+        Ok(())
+    })
+}
+
+async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Value) -> Result<()> {
+    let mut serialized = serde_json::to_vec(message)?;
+    serialized.push(b'\n');
+    writer.write_all(&serialized).await?;
+    writer.flush().await?;
     Ok(())
 }
 
-async fn handle_jsonrpc_message(
-    msg: Value,
+/// Tool calls in progress.
+struct ToolCalls {
+    backend: Arc<ToolBackend>,
+    logger: FileLogger,
+    /// Limits how many calls run at a time. The others wait for their turn as tasks, so the
+    /// loop keeps reading.
+    slots: Arc<Semaphore>,
+    tasks: JoinSet<Value>,
+    /// Request id and cancellation handle of every task.
+    requests: HashMap<Id, (Value, AbortHandle)>,
+}
+
+impl ToolCalls {
+    fn new(backend: Arc<ToolBackend>, logger: FileLogger) -> Self {
+        Self {
+            backend,
+            logger,
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS)),
+            tasks: JoinSet::new(),
+            requests: HashMap::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn start(&mut self, req_id: Value, call: ToolCall, client: &str) {
+        let backend = Arc::clone(&self.backend);
+        let logger = self.logger.clone();
+        let slots = Arc::clone(&self.slots);
+        let client = client.to_owned();
+        let id = req_id.clone();
+        let handle = self.tasks.spawn(async move {
+            // The semaphore is never closed.
+            let _slot = slots.acquire().await;
+            run_tool_call(id, call, &backend, &logger, &client).await
+        });
+        self.requests.insert(handle.id(), (req_id, handle));
+    }
+
+    /// Stops the call with the given request id. It gets no response, as MCP demands.
+    fn cancel(&self, req_id: &Value) {
+        for (id, handle) in self.requests.values() {
+            if id == req_id {
+                handle.abort();
+            }
+        }
+    }
+
+    /// Waits for the next call to end and returns its response, unless it was cancelled.
+    /// Returns `None` when there are no calls.
+    async fn next(&mut self) -> Option<Option<Value>> {
+        let outcome = self.tasks.join_next_with_id().await?;
+        let task = match &outcome {
+            Ok((task, _)) => *task,
+            Err(err) => err.id(),
+        };
+        let request = self.requests.remove(&task);
+        Some(match outcome {
+            Ok((_, response)) => Some(response),
+            Err(err) if err.is_cancelled() => None,
+            Err(err) => {
+                self.logger
+                    .error("mcp:tool", &format!("tool call failed: {err}"));
+                request.map(|(req_id, _)| jsonrpc_error(req_id, -32603, "Internal error"))
+            }
+        })
+    }
+}
+
+/// Handles one line of input and returns the response, if there is one already.
+fn handle_line(
+    line: &[u8],
     client: &mut String,
-    backend: &ToolBackend,
+    calls: &mut ToolCalls,
+    logger: &FileLogger,
+) -> Option<Value> {
+    let line = line.trim_ascii();
+    if line.is_empty() {
+        return None;
+    }
+    let message = match std::str::from_utf8(line) {
+        Ok(text) => serde_json::from_str::<Value>(text).map_err(|err| err.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    match message {
+        Ok(message) => handle_jsonrpc_message(&message, client, calls, logger),
+        Err(reason) => {
+            logger.warn("mcp:parse", &format!("invalid JSON-RPC line: {reason}"));
+            Some(jsonrpc_error(Value::Null, -32700, "Parse error"))
+        }
+    }
+}
+
+fn handle_jsonrpc_message(
+    msg: &Value,
+    client: &mut String,
+    calls: &mut ToolCalls,
     logger: &FileLogger,
 ) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
@@ -202,16 +329,21 @@ async fn handle_jsonrpc_message(
         // Ignore responses or malformed notifications without an id.
         return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request"));
     };
+    let params = obj.get("params").unwrap_or(&Value::Null);
 
     // Notifications carry no `id` and MUST NOT receive a response.
     let Some(req_id) = id else {
-        if method != "notifications/initialized" && method != "notifications/cancelled" {
-            logger.info("mcp:notify", &format!("ignored notification: {method}"));
+        match method {
+            "notifications/initialized" => {}
+            "notifications/cancelled" => {
+                if let Some(cancelled) = params.get("requestId") {
+                    calls.cancel(cancelled);
+                }
+            }
+            other => logger.info("mcp:notify", &format!("ignored notification: {other}")),
         }
         return None;
     };
-
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let reply = match method {
         // Ultra-fast initialize: never block on daemon or LSP warmup.
@@ -245,7 +377,13 @@ async fn handle_jsonrpc_message(
         "resources/templates/list" => jsonrpc_ok(req_id, json!({ "resourceTemplates": [] })),
         "prompts/list" => jsonrpc_ok(req_id, json!({ "prompts": [] })),
         "tools/list" => jsonrpc_ok(req_id, mcp_tools_list_result()),
-        "tools/call" => handle_tool_call(req_id, &params, backend, logger, client).await,
+        "tools/call" => match ToolCall::parse(params) {
+            Ok(call) => {
+                calls.start(req_id, call, client);
+                return None;
+            }
+            Err(message) => jsonrpc_error(req_id, -32602, &message),
+        },
         other => {
             logger.warn("mcp:rpc", &format!("unknown method requested: {other}"));
             jsonrpc_error(req_id, -32601, &format!("Method not found: {other}"))
@@ -255,153 +393,247 @@ async fn handle_jsonrpc_message(
     Some(reply)
 }
 
-async fn handle_tool_call(
-    req_id: Value,
-    params: &Value,
-    backend: &ToolBackend,
-    logger: &FileLogger,
-    client: &str,
-) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return jsonrpc_error(req_id, -32602, "Missing tool name");
-    };
-    let args = params
-        .get("arguments")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+/// Tool call with valid arguments.
+#[derive(Debug, PartialEq)]
+enum ToolCall {
+    Check {
+        path: Option<PathBuf>,
+    },
+    Impact {
+        file: PathBuf,
+        symbol: String,
+        line_hint: Option<u32>,
+        options: ImpactOptions,
+    },
+    Context {
+        file: PathBuf,
+        symbol: String,
+        line_hint: Option<u32>,
+    },
+    Outline {
+        file: PathBuf,
+    },
+}
 
-    let cwd = std::env::current_dir().ok();
-    let started = Instant::now();
-    let target_file: Option<PathBuf>;
+impl ToolCall {
+    /// Reads the parameters of `tools/call`. The error is the message for the client.
+    fn parse(params: &Value) -> std::result::Result<Self, String> {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return Err("Missing tool name".to_string());
+        };
+        let args = Arguments::of(params)?;
+        let file = || args.required("file").map(PathBuf::from);
+        Ok(match name {
+            "check" => Self::Check {
+                path: args
+                    .string("path")?
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from),
+            },
+            "impact" => Self::Impact {
+                file: file()?,
+                symbol: args.required("symbol")?,
+                line_hint: args.integer("line_hint")?,
+                options: impact_options(&args)?,
+            },
+            "context" => Self::Context {
+                file: file()?,
+                symbol: args.required("symbol")?,
+                line_hint: args.integer("line_hint")?,
+            },
+            "outline" => Self::Outline { file: file()? },
+            unknown => return Err(format!("Unknown tool: {unknown}")),
+        })
+    }
 
-    let result: Result<String> = match name {
-        "check" => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from);
-            target_file = resolve_check_target(path.as_deref()).ok().map(|t| t.file);
-            execute_check(backend, path.as_deref())
-                .await
-                .map(|summary| format_check_text(&summary, cwd.as_deref()))
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Check { .. } => "check",
+            Self::Impact { .. } => "impact",
+            Self::Context { .. } => "context",
+            Self::Outline { .. } => "outline",
         }
-        "impact" => {
-            let Some(file) = args.get("file").and_then(Value::as_str) else {
-                return jsonrpc_error(req_id, -32602, "Missing required argument 'file'");
-            };
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return jsonrpc_error(req_id, -32602, "Missing required argument 'symbol'");
-            };
-            let line_hint = args
-                .get("line_hint")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32);
-            let file_path = PathBuf::from(file);
-            target_file = Some(file_path.clone());
-            execute_impact(
-                backend,
-                &file_path,
+    }
+
+    /// Runs the tool. Returns its report and the file to attribute the call to.
+    async fn run(self, backend: &ToolBackend) -> Result<(String, PathBuf)> {
+        match self {
+            Self::Check { path } => {
+                // Searches directories, which must not hold up other requests.
+                let target = spawn_blocking(move || resolve_check_target(path.as_deref()))
+                    .await
+                    .map_err(std::io::Error::from)??;
+                let summary = execute_check_on(backend, &target).await?;
+                let cwd = std::env::current_dir().ok();
+                Ok((format_check_text(&summary, cwd.as_deref()), target.file))
+            }
+            Self::Impact {
+                file,
                 symbol,
                 line_hint,
-                &impact_options(&args),
-            )
-            .await
-            .map(|summary| format_impact_text(&summary))
-        }
-        "context" => {
-            let Some(file) = args.get("file").and_then(Value::as_str) else {
-                return jsonrpc_error(req_id, -32602, "Missing required argument 'file'");
-            };
-            let Some(symbol) = args.get("symbol").and_then(Value::as_str) else {
-                return jsonrpc_error(req_id, -32602, "Missing required argument 'symbol'");
-            };
-            let line_hint = args
-                .get("line_hint")
-                .and_then(Value::as_u64)
-                .map(|v| v as u32);
-            let file_path = PathBuf::from(file);
-            target_file = Some(file_path.clone());
-            execute_context(backend, &file_path, symbol, line_hint)
-                .await
-                .map(|summary| format_context_text(&summary))
-        }
-        "outline" => {
-            let Some(file) = args.get("file").and_then(Value::as_str) else {
-                return jsonrpc_error(req_id, -32602, "Missing required argument 'file'");
-            };
-            let file_path = PathBuf::from(file);
-            target_file = Some(file_path.clone());
-            execute_outline(backend, &file_path)
-                .await
-                .map(|summary| format_outline_text(&summary))
-        }
-        unknown => {
-            return jsonrpc_error(req_id, -32602, &format!("Unknown tool: {unknown}"));
-        }
-    };
-
-    match result {
-        Ok(text) => {
-            let elapsed = started.elapsed();
-            record_for_client(
-                name,
-                target_file.as_deref(),
-                elapsed,
-                text.len() as u64,
-                &detect_client(Some(client), "Unknown"),
-            );
-            jsonrpc_ok(
-                req_id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": text
-                    }],
-                    "isError": false
-                }),
-            )
-        }
-        Err(err) => {
-            logger.warn("mcp:tool", &format!("tool '{name}' failed: {err}"));
-            jsonrpc_ok(
-                req_id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("error: {err}")
-                    }],
-                    "isError": true
-                }),
-            )
+                options,
+            } => {
+                let summary = execute_impact(backend, &file, &symbol, line_hint, &options).await?;
+                Ok((format_impact_text(&summary), file))
+            }
+            Self::Context {
+                file,
+                symbol,
+                line_hint,
+            } => {
+                let summary = execute_context(backend, &file, &symbol, line_hint).await?;
+                Ok((format_context_text(&summary), file))
+            }
+            Self::Outline { file } => {
+                let summary = execute_outline(backend, &file).await?;
+                Ok((format_outline_text(&summary), file))
+            }
         }
     }
 }
 
-/// Reads the optional arguments of `impact`. Patterns may be given as one comma-separated
-/// string or as an array.
-fn impact_options(args: &Map<String, Value>) -> ImpactOptions {
-    let defaults = ImpactOptions::default();
-    let number = |name: &str| {
-        let value = args.get(name)?.as_u64()?;
-        Some(usize::try_from(value).unwrap_or(usize::MAX))
+async fn run_tool_call(
+    req_id: Value,
+    call: ToolCall,
+    backend: &ToolBackend,
+    logger: &FileLogger,
+    client: &str,
+) -> Value {
+    let name = call.name();
+    let started = Instant::now();
+    let (text, is_error) = match call.run(backend).await {
+        Ok((text, file)) => {
+            record_for_client(
+                name,
+                Some(&file),
+                started.elapsed(),
+                text.len() as u64,
+                &detect_client(Some(client), "Unknown"),
+            );
+            (text, false)
+        }
+        Err(err) => {
+            logger.warn("mcp:tool", &format!("tool '{name}' failed: {err}"));
+            (format!("error: {}", err.user_message()), true)
+        }
     };
-    let patterns = |name: &str| match args.get(name) {
-        Some(Value::String(patterns)) => split_patterns([patterns]),
-        Some(Value::Array(patterns)) => split_patterns(patterns.iter().filter_map(Value::as_str)),
-        _ => Vec::new(),
-    };
-    ImpactOptions {
-        limit: number("limit").unwrap_or(defaults.limit),
-        offset: number("offset").unwrap_or(defaults.offset),
-        summary_only: args
-            .get("summary_only")
-            .and_then(Value::as_bool)
-            .unwrap_or(defaults.summary_only),
-        path_filter: patterns("path_filter"),
-        exclude: patterns("exclude"),
+    jsonrpc_ok(
+        req_id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": text
+            }],
+            "isError": is_error
+        }),
+    )
+}
+
+/// Arguments of a tool call. Values of the wrong type are errors: ignoring them would answer
+/// another question than the one that was asked.
+struct Arguments<'a>(Option<&'a Map<String, Value>>);
+
+type ArgumentResult<T> = std::result::Result<T, String>;
+
+impl<'a> Arguments<'a> {
+    fn of(params: &'a Value) -> ArgumentResult<Self> {
+        match params.get("arguments") {
+            None | Some(Value::Null) => Ok(Self(None)),
+            Some(Value::Object(args)) => Ok(Self(Some(args))),
+            Some(other) => Err(format!(
+                "Invalid 'arguments': expected an object, got {}",
+                describe(other)
+            )),
+        }
     }
+
+    /// Converts an argument with `read`, which returns `None` for a value of the wrong type.
+    fn read<T>(
+        &self,
+        name: &str,
+        expected: &str,
+        read: impl FnOnce(&Value) -> Option<T>,
+    ) -> ArgumentResult<Option<T>> {
+        // Some clients send null for every optional argument.
+        let value = self.0.and_then(|args| args.get(name));
+        let Some(value) = value.filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        read(value).map(Some).ok_or_else(|| {
+            format!(
+                "Invalid argument '{name}': expected {expected}, got {}",
+                describe(value)
+            )
+        })
+    }
+
+    fn string(&self, name: &str) -> ArgumentResult<Option<String>> {
+        self.read(name, "a string", |value| value.as_str().map(str::to_owned))
+    }
+
+    fn required(&self, name: &str) -> ArgumentResult<String> {
+        self.string(name)?
+            .ok_or_else(|| format!("Missing required argument '{name}'"))
+    }
+
+    fn boolean(&self, name: &str) -> ArgumentResult<Option<bool>> {
+        self.read(name, "a boolean", Value::as_bool)
+    }
+
+    fn integer<T: TryFrom<u64>>(&self, name: &str) -> ArgumentResult<Option<T>> {
+        self.read(name, "a non-negative integer", |value| {
+            let number = value.as_u64().or_else(|| {
+                // JSON does not tell 5.0 from 5, and some clients only have floats.
+                let float = value.as_f64()?;
+                let is_integer =
+                    float.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&float);
+                is_integer.then_some(float as u64)
+            })?;
+            T::try_from(number).ok()
+        })
+    }
+
+    /// Reads patterns, given as one comma-separated string or as an array of them.
+    fn patterns(&self, name: &str) -> ArgumentResult<Vec<String>> {
+        let patterns = self.read(name, "a string or an array of strings", |value| {
+            Some(match value {
+                Value::String(patterns) => split_patterns([patterns]),
+                Value::Array(patterns) => split_patterns(
+                    patterns
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()?,
+                ),
+                _ => return None,
+            })
+        })?;
+        Ok(patterns.unwrap_or_default())
+    }
+}
+
+/// Describes a value of the wrong type in an error message.
+fn describe(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(value) => format!("the boolean {value}"),
+        Value::Number(value) => format!("the number {value}"),
+        Value::String(_) => "a string".to_string(),
+        Value::Array(_) => "an array".to_string(),
+        Value::Object(_) => "an object".to_string(),
+    }
+}
+
+fn impact_options(args: &Arguments<'_>) -> ArgumentResult<ImpactOptions> {
+    let defaults = ImpactOptions::default();
+    Ok(ImpactOptions {
+        limit: args.integer("limit")?.unwrap_or(defaults.limit),
+        offset: args.integer("offset")?.unwrap_or(defaults.offset),
+        summary_only: args
+            .boolean("summary_only")?
+            .unwrap_or(defaults.summary_only),
+        path_filter: args.patterns("path_filter")?,
+        exclude: args.patterns("exclude")?,
+    })
 }
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -479,7 +711,7 @@ mod tests {
 
     #[test]
     fn impact_options_accept_strings_and_arrays() {
-        let parse = |args: Value| impact_options(args.as_object().unwrap());
+        let parse = |args: Value| impact_options(&Arguments(args.as_object())).unwrap();
         assert_eq!(parse(json!({})), ImpactOptions::default());
         assert_eq!(
             parse(json!({
@@ -499,6 +731,122 @@ mod tests {
         );
     }
 
+    /// Runs the loop on `input` and returns its responses.
+    async fn respond_to(input: &[u8]) -> Vec<Value> {
+        let logger = FileLogger::noop();
+        let backend = Arc::new(ToolBackend::persistent(logger.clone()));
+        let mut output = Vec::new();
+        // A tiny buffer splits every line into many reads.
+        let reader = BufReader::with_capacity(7, input);
+        serve_mcp_loop(reader, &mut output, &backend, &logger)
+            .await
+            .unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn invalid_input_is_a_parse_error_and_not_the_end() {
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"\xff\"}\n",
+        );
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n\n");
+        input.extend_from_slice(b"{not json}\n");
+        // The last line may lack its end.
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}");
+
+        let responses = respond_to(&input).await;
+        assert_eq!(responses.len(), 4, "{responses:?}");
+        for index in [0, 2] {
+            assert_eq!(responses[index]["error"]["code"], -32700);
+            assert_eq!(responses[index]["id"], Value::Null);
+        }
+        assert_eq!(responses[1], jsonrpc_ok(json!(2), json!({})));
+        assert_eq!(responses[3], jsonrpc_ok(json!(3), json!({})));
+    }
+
+    #[tokio::test]
+    async fn arguments_of_the_wrong_type_are_invalid_params() {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "check", "arguments": { "path": 123 } }
+        });
+        let responses = respond_to(call.to_string().as_bytes()).await;
+        assert_eq!(
+            responses,
+            [jsonrpc_error(
+                json!(1),
+                -32602,
+                "Invalid argument 'path': expected a string, got the number 123"
+            )]
+        );
+    }
+
+    #[test]
+    fn tool_arguments_are_checked() {
+        let parse = |name: &str, arguments: Value| {
+            ToolCall::parse(&json!({ "name": name, "arguments": arguments }))
+        };
+        for (name, arguments, problem) in [
+            ("check", json!([]), "'arguments': expected an object"),
+            ("outline", json!({}), "Missing required argument 'file'"),
+            ("outline", json!({ "file": null }), "Missing required"),
+            ("context", json!({ "file": "a.py" }), "argument 'symbol'"),
+            (
+                "context",
+                json!({ "file": "a.py", "symbol": "f", "line_hint": -1 }),
+                "'line_hint': expected a non-negative integer, got the number -1",
+            ),
+            (
+                "impact",
+                json!({ "file": "a.py", "symbol": "f", "limit": 2.5 }),
+                "'limit': expected",
+            ),
+            (
+                "impact",
+                json!({ "file": "a.py", "symbol": "f", "summary_only": "yes" }),
+                "'summary_only': expected a boolean, got a string",
+            ),
+            (
+                "impact",
+                json!({ "file": "a.py", "symbol": "f", "exclude": ["a", 1] }),
+                "'exclude': expected a string or an array of strings, got an array",
+            ),
+            ("rename", json!({}), "Unknown tool: rename"),
+        ] {
+            let message = parse(name, arguments).unwrap_err();
+            assert!(message.contains(problem), "{message}");
+        }
+
+        for arguments in [
+            Value::Null,
+            json!({}),
+            json!({ "path": null }),
+            json!({ "path": "" }),
+        ] {
+            assert_eq!(
+                parse("check", arguments),
+                Ok(ToolCall::Check { path: None })
+            );
+        }
+        let hint = |line: Value| {
+            let arguments = json!({ "file": "a.py", "symbol": "f", "line_hint": line });
+            match parse("context", arguments) {
+                Ok(ToolCall::Context { line_hint, .. }) => line_hint,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(hint(json!(3)), Some(3));
+        assert_eq!(hint(json!(3.0)), Some(3));
+        assert_eq!(hint(Value::Null), None);
+    }
+
     #[tokio::test]
     async fn mcp_loop_handles_handshake_and_empty_discovery_lists() {
         let input = concat!(
@@ -513,7 +861,7 @@ mod tests {
         let reader = BufReader::new(input.as_bytes());
         let mut output: Vec<u8> = Vec::new();
         let logger = FileLogger::noop();
-        let backend = ToolBackend::persistent(logger.clone());
+        let backend = Arc::new(ToolBackend::persistent(logger.clone()));
 
         serve_mcp_loop(reader, &mut output, &backend, &logger)
             .await

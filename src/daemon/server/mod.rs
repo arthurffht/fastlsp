@@ -25,10 +25,11 @@ use self::pool::SessionPool;
 use crate::daemon::logger::FileLogger;
 
 pub use self::config::{
-    parse_idle_timeout_secs, parse_indexing_timeout_secs, resolve_idle_timeout_from_env,
-    DaemonConfig, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL, DEFAULT_MAX_CHILD_RSS_BYTES,
-    DEFAULT_MAX_WORKSPACES, IDLE_TIMEOUT_ENV_VAR, INDEXING_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS,
-    MAX_INDEXING_TIMEOUT_SECS, MIN_IDLE_TIMEOUT_SECS,
+    parse_idle_timeout_secs, parse_indexing_timeout_secs, parse_max_servers,
+    resolve_idle_timeout_from_env, DaemonConfig, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IDLE_TTL,
+    DEFAULT_MAX_CHILD_RSS_BYTES, DEFAULT_MAX_WORKSPACES, IDLE_TIMEOUT_ENV_VAR,
+    INDEXING_TIMEOUT_ENV_VAR, MAX_IDLE_TIMEOUT_SECS, MAX_INDEXING_TIMEOUT_SECS, MAX_MAX_SERVERS,
+    MAX_SERVERS_ENV_VAR, MIN_IDLE_TIMEOUT_SECS,
 };
 pub use self::documents::confine_daemon_file_path;
 pub use self::handlers::ActiveWorkspaceInfo;
@@ -45,8 +46,6 @@ pub struct DaemonState {
     shutdown_tx: watch::Sender<bool>,
     connections_accepted: AtomicU64,
     open_connections: watch::Sender<usize>,
-    #[cfg(windows)]
-    job_object: Option<Arc<crate::ipc::windows::ChildJobObject>>,
 }
 
 /// Locks daemon bookkeeping, which every critical section leaves in a consistent state.
@@ -57,18 +56,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl DaemonState {
     pub fn new(config: DaemonConfig, logger: FileLogger) -> (Arc<Self>, watch::Receiver<bool>) {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        #[cfg(windows)]
-        let job_object = match crate::ipc::windows::ChildJobObject::create() {
-            Ok(job) => Some(Arc::new(job)),
-            Err(err) => {
-                logger.warn(
-                    "daemon:init",
-                    &format!("failed to create Win32 Job Object: {err}"),
-                );
-                None
-            }
-        };
-
         let now = Instant::now();
         let state = Arc::new(Self {
             pool: Mutex::new(SessionPool::new(config.max_workspaces)),
@@ -79,8 +66,6 @@ impl DaemonState {
             shutdown_tx,
             connections_accepted: AtomicU64::new(0),
             open_connections: watch::Sender::new(0),
-            #[cfg(windows)]
-            job_object,
         });
         (state, shutdown_rx)
     }

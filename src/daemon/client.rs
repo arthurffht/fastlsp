@@ -201,9 +201,9 @@ async fn query_status() -> Result<Value> {
 
 async fn ensure_daemon_started() -> Result<()> {
     #[cfg(windows)]
-    let _guard = crate::ipc::windows::StartupMutex::acquire()?;
+    let _guard = crate::ipc::windows::StartupMutex::acquire().await?;
     #[cfg(unix)]
-    let _guard = crate::ipc::unix::StartupLock::acquire()?;
+    let _guard = crate::ipc::unix::StartupLock::acquire().await?;
 
     // Re-check after acquiring startup lock in case another process just launched it.
     match query_status().await {
@@ -241,7 +241,10 @@ async fn execute_in_process_fallback(method: &str, params: Value) -> Result<Valu
     state.shutdown_all_sessions().await;
 
     if let Some(err) = resp.error {
-        return Err(FastLspError::Protocol(err.message));
+        return Err(FastLspError::DaemonRpc {
+            code: err.code,
+            message: err.message,
+        });
     }
     Ok(resp.result.unwrap_or(Value::Null))
 }

@@ -17,6 +17,19 @@ pub const DEFAULT_MAX_OPEN_DOCUMENTS: usize = 128;
 /// Maximum number of distinct changed paths remembered between two requests.
 pub const MAX_PENDING_WATCHED_PATHS: usize = 8192;
 
+/// Leading bytes searched for a NUL, which source code does not contain but nearly every binary
+/// format does.
+const BINARY_PROBE_BYTES: usize = 8192;
+
+/// Reads a source file, which has to be UTF-8 text because LSP cannot transfer anything else.
+pub fn read_source_text(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).map_err(|err| FastLspError::file_access(path, err))?;
+    if bytes.iter().take(BINARY_PROBE_BYTES).any(|byte| *byte == 0) {
+        return Err(FastLspError::NotText(path.to_path_buf()));
+    }
+    String::from_utf8(bytes).map_err(|_| FastLspError::NotText(path.to_path_buf()))
+}
+
 /// LSP `FileChangeType` numeric codes for `workspace/didChangeWatchedFiles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -145,13 +158,13 @@ impl DocumentSyncState {
             Some(prev) => SyncAction::Change {
                 uri,
                 version: prev.version.saturating_add(1),
-                text: fs::read_to_string(&path)?,
+                text: read_source_text(&path)?,
             },
             None => SyncAction::Open {
                 uri,
                 language_id: language.lsp_language_id(&path).to_string(),
                 version: 1,
-                text: fs::read_to_string(&path)?,
+                text: read_source_text(&path)?,
             },
         };
 
@@ -395,6 +408,29 @@ fn should_ignore_watched_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_utf8_text_is_read_as_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read = |name: &str, content: &[u8]| {
+            let path = tmp.path().join(name);
+            fs::write(&path, content).unwrap();
+            read_source_text(&path)
+        };
+        assert_eq!(read("utf8.py", "# café\n".as_bytes()).unwrap(), "# café\n");
+        assert_eq!(read("empty.py", b"").unwrap(), "");
+        for (name, content) in [
+            ("latin1.py", b"# caf\xe9\n".as_slice()),
+            ("utf16.py", b"\xff\xfe#\0\n\0"),
+            ("binary.ts", b"G\0\x11"),
+        ] {
+            let err = read(name, content).unwrap_err();
+            assert!(matches!(err, FastLspError::NotText(_)), "{name}: {err}");
+            assert!(err.to_string().contains(name), "{err}");
+        }
+        let err = read_source_text(&tmp.path().join("gone.py")).unwrap_err();
+        assert!(matches!(err, FastLspError::FileNotFound(_)), "{err}");
+    }
 
     #[test]
     fn diff_file_transitions_open_unchanged_change() {

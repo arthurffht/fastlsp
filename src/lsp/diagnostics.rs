@@ -128,6 +128,10 @@ pub struct DiagnosticsSummary {
     /// yet, so an empty `diagnostics` list does not mean the file is clean.
     #[serde(default)]
     pub indexing: bool,
+    /// Source files left out because they are not UTF-8 text. Set by the client, which selects
+    /// the files.
+    #[serde(default)]
+    pub skipped_files: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,6 +148,8 @@ struct UriDiagnosticsEntry {
     push_revision: u64,
     /// Document version declared by the latest `publishDiagnostics`, if any.
     push_version: Option<i64>,
+    /// The server had nothing left to analyze after the latest `publishDiagnostics`.
+    push_is_final: bool,
     /// The file lies outside the workspace root.
     external: bool,
     /// Value of the update counter when this entry last changed.
@@ -202,7 +208,26 @@ impl DiagnosticsStore {
         entry.push_items = items;
         entry.push_revision = revision;
         entry.push_version = version;
+        entry.push_is_final = false;
         entry.pushed_since_pull = true;
+    }
+
+    /// Store revision of the latest push for `uri`, or zero when none has arrived.
+    pub fn push_revision(&self, uri: &str) -> u64 {
+        self.by_uri.get(uri).map_or(0, |e| e.push_revision)
+    }
+
+    /// Records that the push for `uri` with `push_revision` was the last word of the server on
+    /// the synced document. Does nothing if another one arrived since.
+    pub fn mark_push_final(&mut self, uri: &str, push_revision: u64) {
+        if let Some(entry) = self.by_uri.get_mut(uri) {
+            entry.push_is_final |= entry.push_revision == push_revision;
+        }
+    }
+
+    /// Returns true if [`Self::mark_push_final`] was called for the latest push for `uri`.
+    pub fn is_push_final(&self, uri: &str) -> bool {
+        self.by_uri.get(uri).is_some_and(|e| e.push_is_final)
     }
 
     /// Returns the entry for `uri`, creating it if needed. A new file outside the workspace
@@ -391,6 +416,7 @@ impl DiagnosticsStore {
             truncated_count,
             overflow_notice,
             indexing: false,
+            skipped_files: 0,
         }
     }
 
@@ -416,6 +442,25 @@ fn parse_lsp_position(val: &Value) -> Option<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_push_can_be_final() {
+        let mut store = DiagnosticsStore::new();
+        assert_eq!(store.push_revision("file:///a.py"), 0);
+        store.update_push("file:///a.py".to_string(), Some(2), Vec::new());
+        let early = store.push_revision("file:///a.py");
+        store.update_push("file:///a.py".to_string(), Some(2), Vec::new());
+        store.mark_push_final("file:///a.py", early);
+        assert!(!store.is_push_final("file:///a.py"));
+        let latest = store.push_revision("file:///a.py");
+        store.mark_push_final("file:///a.py", latest);
+        assert!(store.is_push_final("file:///a.py"));
+        // Pushes for other files do not matter, and the next one for this file does.
+        store.update_push("file:///b.py".to_string(), None, Vec::new());
+        assert!(store.is_push_final("file:///a.py"));
+        store.update_push("file:///a.py".to_string(), Some(3), Vec::new());
+        assert!(!store.is_push_final("file:///a.py"));
+    }
 
     fn mk_diag(uri: &str, line: u32, severity: DiagnosticSeverity, msg: &str) -> DiagnosticItem {
         DiagnosticItem {

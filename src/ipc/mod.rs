@@ -7,9 +7,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::error::{FastLspError, Result};
 use crate::update::is_newer;
 
+pub mod processes;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "named pipe security, job objects and process queries are Win32 calls"
+)]
 pub mod windows;
 
 /// Maximum length-prefixed IPC frame payload size (64 MB).
@@ -215,6 +220,7 @@ pub fn user_scope_hash() -> String {
 
     #[cfg(unix)]
     {
+        #[allow(unsafe_code, reason = "the user id is only available from libc")]
         // SAFETY: `geteuid` is thread-safe and has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let user = std::env::var("USER").unwrap_or_default();
@@ -244,7 +250,11 @@ pub fn ipc_endpoint_display() -> String {
     }
 }
 
-/// Queries the resident set size (RSS) in bytes of a child process by PID.
+/// Queries the resident set size (RSS) in bytes of a single process, without the ones it
+/// started. See [`processes::ProcessTable`] for those.
+///
+/// Blocks, on macOS even for as long as it takes to run `ps`. Asynchronous code uses
+/// [`measure_rss_bytes`].
 pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     #[cfg(windows)]
     {
@@ -256,10 +266,24 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// Runs [`process_rss_bytes`] without blocking the calling task.
+pub async fn measure_rss_bytes(pid: u32) -> Option<u64> {
+    tokio::task::spawn_blocking(move || process_rss_bytes(pid))
+        .await
+        .ok()
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[tokio::test]
+    async fn own_memory_can_be_measured_without_blocking() {
+        assert!(measure_rss_bytes(std::process::id()).await > Some(0));
+        assert_eq!(measure_rss_bytes(u32::MAX).await, None);
+    }
 
     #[tokio::test]
     async fn framing_round_trip_and_max_frame_rejection() {

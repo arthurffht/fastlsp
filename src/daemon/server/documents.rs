@@ -2,20 +2,20 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
+use super::session::SessionLease;
 use super::{lock, DaemonState};
 use crate::daemon::root::{
     confine_path_to_workspace, is_path_within_root, resolve_workspace, resolve_workspace_root,
     Language,
 };
-use crate::daemon::sync::{FileSnapshot, SyncAction};
+use crate::daemon::sync::{read_source_text, FileSnapshot, SyncAction};
 use crate::error::{FastLspError, Result};
-use crate::lsp::client::LspClient;
 
 /// A document the language server has received, ready to be queried.
 pub(super) struct SyncedDocument {
-    pub(super) client: Arc<LspClient>,
+    /// Keeps the session from being evicted while the document is being queried.
+    pub(super) session: SessionLease,
     path: PathBuf,
     pub(super) uri: String,
     /// Content read while syncing, or `None` when the document was already up to date.
@@ -28,7 +28,7 @@ impl SyncedDocument {
     pub(super) fn take_text(&mut self) -> Result<String> {
         match self.text.take() {
             Some(text) => Ok(text),
-            None => Ok(fs::read_to_string(&self.path)?),
+            None => read_source_text(&self.path),
         }
     }
 }
@@ -43,10 +43,10 @@ impl DaemonState {
         client_path: Option<&str>,
     ) -> Result<SyncedDocument> {
         let canonical_file = match confine_daemon_file_path(file_path, workspace_root) {
-            Err(FastLspError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(err @ FastLspError::FileNotFound(_)) => {
                 // The requested file is gone, and a server may still have it open.
                 self.close_deleted_documents();
-                return Err(FastLspError::Io(err));
+                return Err(err);
             }
             other => other?,
         };
@@ -60,7 +60,7 @@ impl DaemonState {
         }
 
         let session = self.acquire_session(&key, client_path).await?;
-        let client = Arc::clone(&session.client);
+        let client = &session.client;
 
         let mut documents = session.documents.lock().await;
         client
@@ -101,7 +101,7 @@ impl DaemonState {
         drop(documents);
 
         Ok(SyncedDocument {
-            client,
+            session,
             path: canonical_file,
             uri,
             text: pending.into_text(),
@@ -154,7 +154,7 @@ pub fn confine_daemon_file_path(
         }
     }
 
-    Ok(fs::canonicalize(file_path)?)
+    fs::canonicalize(file_path).map_err(|err| FastLspError::file_access(file_path, err))
 }
 
 #[cfg(test)]

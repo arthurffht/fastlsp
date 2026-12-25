@@ -1,64 +1,36 @@
-<img src="assets/fastlsp.svg" width="56" alt="fastlsp logo">
+<p>
+  <a href="https://arthurffht.github.io/fastlsp/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="site/logo-dark.svg">
+      <img src="site/logo-light.svg" width="72" height="72" alt="fastlsp logo">
+    </picture>
+  </a>
+</p>
 
 # fastlsp
 
-Keeps your language servers warm, so coding agents get compiler-accurate answers without a cold start on every call.
+Keeps your language servers warm, so AI coding agents and editors get compiler-accurate answers without a cold start on every call.
 
 One Rust binary: a background LSP daemon, an MCP server with four tools, and a CLI. It works with TypeScript, JavaScript, Python, Rust and Go through the language servers you already have installed.
 
-## Live demo
+<a href="https://arthurffht.github.io/fastlsp/"><img src="site/media/fastlsp-v070-readme.gif" width="100%" alt="Speed race on fastapi/fastapi: fastlsp check on the edited file finishes in 1.37 s, pyright on the whole package in 10.27 s"></a>
 
-<a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-speed-preview.gif" width="100%" alt="Speed race in Windows 11 Terminal on fastapi/fastapi: pyright finishes the whole package in 10.27 s while fastlsp check returns in 1.37 s through a warm daemon"></a>
-
-<p align="center"><sub>Real Windows 11 Terminal recording on <code>fastapi/fastapi</code> &middot; fastlsp v0.6.0 warm daemon (<b>1.37 s</b>) vs <code>pyright</code> whole package (<b>10.27 s</b>) &middot; <a href="https://arthurffht.github.io/fastlsp/#demos">Click for 60 fps HD with audio</a></sub></p>
-
-<table>
-  <tr>
-    <td width="33%" align="center" valign="top">
-      <a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-clip1-speed-poster.webp" alt="Speed race: pyright 10.27 s vs fastlsp 1.37 s"></a><br>
-      <b>Speed Race</b><br>
-      <code>1.37 s</code> vs <code>10.27 s</code><br>
-      <sub><code>fastapi/fastapi</code>, Windows 11</sub>
-    </td>
-    <td width="33%" align="center" valign="top">
-      <a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-clip2-tokens-poster.webp" alt="Token savings: outline -94.5%, impact -98.4%"></a><br>
-      <b>Token Savings</b><br>
-      <code>-94.5%</code> (<code>outline</code>) &middot; <code>-98.4%</code> (<code>impact</code>)<br>
-      <sub>vs reading the whole file, <code>tiktoken</code> <code>o200k_base</code></sub>
-    </td>
-    <td width="33%" align="center" valign="top">
-      <a href="https://arthurffht.github.io/fastlsp/#demos"><img src="https://arthurffht.github.io/fastlsp/media/fastlsp-v060-clip3-setup-poster.webp" alt="Zero-config setup: fastlsp --version, fastlsp doctor, fastlsp check"></a><br>
-      <b>Zero-Config Setup</b><br>
-      <code>doctor</code> auto-detects installed LSPs, instant <code>check</code><br>
-      <sub>One binary, no configuration file</sub>
-    </td>
-  </tr>
-</table>
-
-<p align="center"><a href="https://arthurffht.github.io/fastlsp/#demos">Watch all three clips on the live demo page &rarr;</a></p>
-
-## Why?
-
-**Every check starts cold.** An agent that runs `cargo check`, `pyright` or `tsc` after an edit pays for process startup and project loading each time. On FastAPI, a `pyright` run takes about 9 seconds, and the next run takes just as long. fastlsp loads the project once and keeps the server running between calls.
-
-**Raw text fills the context window.** Reading a whole file to find one signature, or grepping a common identifier, spends tokens on text the agent does not need. fastlsp returns a symbol outline, a type signature or a capped list of real references instead.
+<sub><code>fastapi/fastapi</code>, same edit, same machine. <code>pyright</code> checks the whole package, fastlsp checks the edited file through a warm daemon. <a href="https://arthurffht.github.io/fastlsp/">Watch the clips with sound</a>.</sub>
 
 ## Install
 
-**Install with your AI agent** — paste this into your coding agent:
-
-```text
-Install fastlsp from https://github.com/arthurffht/fastlsp, run fastlsp doctor, and configure it as an MCP server for this workspace.
+```bash
+cargo install --git https://github.com/arthurffht/fastlsp
 ```
 
-Or install directly from your terminal (SHA-256 verified):
+fastlsp is not on crates.io yet, so Cargo installs it from this repository. Prebuilt binaries follow the latest [GitHub release](https://github.com/arthurffht/fastlsp/releases) and are verified with SHA-256:
 
 ```bash
-# macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh
-
 # Homebrew (macOS, Linux)
 brew install arthurffht/tap/fastlsp
+
+# Install script (macOS, Linux)
+curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh
 ```
 
 ```powershell
@@ -66,52 +38,36 @@ brew install arthurffht/tap/fastlsp
 irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex
 ```
 
-Prebuilt archives with SHA-256 checksums are on [GitHub Releases](https://github.com/arthurffht/fastlsp/releases), or build from source with `cargo install --git https://github.com/arthurffht/fastlsp --locked`.
-
-Verify detected language servers and configure MCP clients safely:
+Then check which language servers it found:
 
 ```bash
-fastlsp doctor               # check installed language servers
-fastlsp install --dry-run    # preview client config changes before writing
-fastlsp install              # apply setup with reversible .fastlsp.bak backups
+fastlsp doctor
 ```
 
-Keep it current, or stop the background daemon:
-
-```bash
-fastlsp update --check       # report whether a newer release is available
-fastlsp update               # install it, SHA-256 verified (Homebrew: brew upgrade arthurffht/tap/fastlsp)
-fastlsp stop                 # same as fastlsp daemon --stop
-```
-
-`doctor` and `ui` also look for a new release at most once a day. Set `FASTLSP_NO_UPDATE_CHECK=1` to turn that off.
+No configuration file is needed.
 
 ## Benchmarks
 
-### Whole-Task Benchmark (10-Cycle Agent Loop)
+| Task | Baseline | fastlsp | Change | Measured with |
+| --- | ---: | ---: | ---: | --- |
+| Check after an edit, `fastapi/fastapi` | 10.27 s (whole package) | **1.37 s** (edited file) | **7.5× faster** | 0.6.0, Windows 11 |
+| References to `match`, `honojs/hono` | 11,115 tokens | **169 tokens** | **-98.5%** | 0.7.0, `o200k_base` |
+| Check after an edit, `honojs/hono` | 1.60 s (project without tests) | **140.6 ms** (edited file) | **11.4× faster** | 0.7.0, Windows 11 |
+| Repeat TypeScript check, `colinhacks/zod` | 11.67 s (whole project) | **84.1 ms** (one file) | **138.8× faster** | 0.1.0, Linux |
 
-Ten consecutive agent coding cycles (`check` + `outline` + `impact` vs. baseline CLI checker + full file read + `git grep`), measured with `fastlsp 0.4.0` via [`bench/whole_task.sh`](bench/whole_task.sh):
+- **Check:** `pyright fastapi` checks the whole package, `fastlsp check fastapi/applications.py` checks the edited file through a warm daemon. The difference is 8.90 s. Measured again with 0.7.0, the medians are 8.88 s and 1.69 s. On hono the baseline is `tsc --noEmit -p tsconfig.build.json`.
+- **Rust:** an incremental `cargo check` is faster than fastlsp after an edit, 1.61 s against 2.38 s in this repository. Use fastlsp there for references, types and outlines.
+- **References:** `git grep -nw match -- src` against `fastlsp impact src/router.ts match --summary-only`, at commit `4e045df`. fastlsp returns 16 exact references across 12 files, with no `--line` needed.
+- **Repeat check:** `tsc --noEmit` against `fastlsp check` on an unchanged file through a warm daemon. The same check on a Rust file in this repository took 20.5 ms on Windows 11 with 0.1.0.
+- **MCP schema:** 1,475 characters for all four tools, about 369 tokens.
+- **Daemon status:** 18.7 ms with 0.7.0 on Windows 11. This is `fastlsp daemon --status`, median of 31 runs with process start included. It measures the daemon answering, not a project check.
+- **Binary:** 1,927,680 bytes on Windows x64 (~1.9 MB). The test suite has 275 passing tests.
 
-| Repository | Baseline 10 cycles | Warm `fastlsp` 10 cycles | One-time cold warmup | Whole-task speedup | Context tokens (10 cycles) | Token reduction |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fastapi` (`pyright`) | 88.70 s | **1.41 s** | 2.38 s | **63.1x** (23.4x incl. cold) | 2,082,415 → **50,958** | **97.6%** |
-| `zod` (`tsc --noEmit`) | 107.44 s | **3.33 s** | 0.78 s | **32.3x** (26.1x incl. cold) | 1,018,465 → **94,971** | **90.7%** |
+Run `fastlsp bench` to measure your own project. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the full 0.7.0 results, hardware and commands. Whole-task runs and older versions are in [bench/RESULTS.md](bench/RESULTS.md).
 
-### Single-Call Latency & Context Footprint
+## MCP server
 
-| | ripgrep (Rust) | fastapi (Python) | zod (TypeScript) |
-| --- | ---: | ---: | ---: |
-| Checker CLI (repeat median) | `cargo check` (362 ms) | `pyright` (9,124 ms) | `tsc --noEmit` (11,666 ms) |
-| Warm `fastlsp check` | **23.0 ms** | **2.3 ms** | **84.1 ms** |
-| Tokens: full file → `outline` | 10,922 → **939** | 49,770 → **3,779** | 25,880 → **8,369** |
-| Tokens: `git grep` → `impact` | 2,266 → **1,443** | 29,141 → **718** | 25,392 → **941** |
-
-- Repeat and warm single-call times are medians of 5 runs; MCP schema for all four tools is ~369 tokens.
-- Reproduce locally with [`bench/whole_task.sh`](bench/whole_task.sh) / [`bench/whole_task.ps1`](bench/whole_task.ps1) or `fastlsp bench`. Full pinned commits, hardware, p95 values, and RSS live in [`bench/RESULTS.md`](bench/RESULTS.md).
-
-## Usage
-
-fastlsp works with **any MCP-compatible coding agent or editor** over standard `stdio` MCP:
+fastlsp works with any MCP client that supports stdio. Add it to the client's configuration:
 
 ```json
 {
@@ -124,37 +80,68 @@ fastlsp works with **any MCP-compatible coding agent or editor** over standard `
 }
 ```
 
-Use `fastlsp install --print-config json|toml` or `fastlsp install --client <name>`. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+`fastlsp install --print-config json` prints this snippet, and `toml` prints it for TOML clients. `fastlsp install --dry-run` previews automatic setup for supported clients, and `fastlsp install` applies it and keeps a `.fastlsp.bak` backup of each file it changes. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 | Tool | Returns |
 | --- | --- |
-| `check` | Diagnostics for a file or workspace, errors first, up to 20 |
+| `check` | Diagnostics for a file or directory, errors first, up to 20 |
 | `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`) |
 | `context` | Type signature, documentation and definition of a symbol |
 | `outline` | Symbols in a file with their line ranges |
 
-Each tool is also a CLI command (`fastlsp check <file>`, `fastlsp impact <file> <symbol>`, `fastlsp context <file> <symbol>`, `fastlsp outline <file>`), and `fastlsp hook --file <path>` stays silent unless the file has errors.
+## CLI
 
-## Local app & savings dashboard
+Each tool is also a command:
 
 ```bash
-fastlsp ui       # opens the local dashboard in a native desktop app window (127.0.0.1:4747)
-fastlsp stats    # prints the same totals in the terminal
+fastlsp check src/router.ts
+fastlsp impact src/router.ts match --summary-only
+fastlsp context src/router.ts match
+fastlsp outline src/router.ts
 ```
 
-- **No telemetry.** Calls are recorded locally in JSON, and the dashboard only binds to `127.0.0.1`.
-- **Usage by agent and workspace.** Inspect latency, call counts, and warm LSP memory per workspace.
-- **Tokens & time saved.** Token savings compare `outline`/`context` output against the source file on disk (4 bytes/token); time saved compares `check`/`hook` calls against the baseline measured by `fastlsp bench`.
+| Command | Purpose |
+| --- | --- |
+| `fastlsp doctor` | Show detected language servers and daemon health |
+| `fastlsp status` | Show the running daemon, its language servers and their memory use |
+| `fastlsp stop` | Stop the daemon |
+| `fastlsp hook --file <path>` | Post-edit check, silent unless the file has errors |
+| `fastlsp bench` | Compare your own checker with a warm daemon |
+| `fastlsp stats` | Time and token totals in the terminal |
+| `fastlsp ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
+| `fastlsp update` | Install the latest release, or only look for one with `--check` |
 
-## Trade-offs & when not to use fastlsp
+There is no telemetry. Calls are recorded locally in JSON, and the dashboard binds only to `127.0.0.1`. `doctor` and `ui` look for a new release at most once a day; set `FASTLSP_NO_UPDATE_CHECK=1` to turn that off.
 
-- **Requires an existing language server.** fastlsp wraps `rust-analyzer`, `basedpyright`/`pyright`, `vtsls`/`typescript-language-server`, or `gopls` — it has no parser or type checker of its own.
-- **One-time cold start & RAM.** The first call loads the project (2.4s on FastAPI, 39s and ~1.5 GB for `rust-analyzer` on ripgrep). Up to three workspaces stay warm, and idle children exit automatically (`FASTLSP_IDLE_TIMEOUT_SECS`, default 15 minutes).
-- **Read-only by design.** fastlsp caps output and does not rewrite code; use `ast-grep` or `cargo fix` for bulk codemods.
+## Supported language servers
+
+| Language | Servers, in order of preference |
+| --- | --- |
+| TypeScript, JavaScript | `vtsls`, `typescript-language-server` |
+| Python | `basedpyright`, `pyright` |
+| Rust | `rust-analyzer` |
+| Go | `gopls` |
+
+fastlsp looks in the project first (`.venv`, `node_modules/.bin`), then on your `PATH`.
+
+## Trade-offs
+
+- **It needs an installed language server.** fastlsp has no parser or type checker of its own.
+- **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`FASTLSP_MAX_SERVERS`), and idle ones exit after 15 minutes (`FASTLSP_IDLE_TIMEOUT_SECS`).
+- **It is read-only.** fastlsp reports and does not rewrite code.
 
 ## Documentation
 
-- [Configuration](docs/CONFIGURATION.md) · [Security Policy](SECURITY.md) · [Threat Model](docs/SECURITY.md) · [Benchmarks](bench/RESULTS.md) · [Contributing](CONTRIBUTING.md)
+| Read | To |
+| --- | --- |
+| [Configuration](docs/CONFIGURATION.md) | Choose language servers, set up clients, tune limits |
+| [Benchmarks](docs/BENCHMARKS.md) | See how 0.7.0 was measured and run it yourself |
+| [Architecture](ARCHITECTURE.md) | Learn how the CLI, daemon and MCP server fit together |
+| [Agent skill](skills/fastlsp/SKILL.md) | Teach a coding agent when to call which tool |
+| [AGENTS.md](AGENTS.md) | Work on this repository, as an agent or a person |
+| [Contributing](CONTRIBUTING.md) | Send a pull request |
+| [Security policy](SECURITY.md) | Report a vulnerability, or read the [threat model](docs/SECURITY.md) |
+| [Changelog](CHANGELOG.md) | See what changed |
 
 ## License
 

@@ -140,11 +140,13 @@ TypeScript servers load the nearest `tsconfig.json`. If it has an empty `files` 
 The daemon starts on the first call. You can also control it directly:
 
 ```bash
-fastlsp daemon --status
+fastlsp status           # or: fastlsp daemon --status
 fastlsp stop             # or: fastlsp daemon --stop
 ```
 
-`fastlsp check` waits up to 2 seconds for the server to report on an edited file. For a directory, it reports only files inside the workspace.
+`fastlsp status` lists the warm language servers with the memory they use, including their child processes.
+
+`fastlsp check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For a directory, it reports only files inside the workspace. Source files that are not UTF-8 text are skipped, and a note such as `[note: skipped 2 non-UTF-8/binary files]` counts those among the first 200 source files. Checking such a file by itself is an error.
 
 ### Loading a project
 
@@ -167,19 +169,21 @@ With `--json`, the result contains `"indexing": true` and the warning goes to st
 
 On Linux and macOS, the daemon runs in its own session and shuts down cleanly on `SIGTERM`, `SIGINT` and `SIGHUP`.
 
-These limits are built in:
+These limits apply:
 
 | Limit | Value |
 | --- | --- |
-| Warm workspaces | 3, least recently used is evicted |
+| Warm language servers | 6, least recently used is evicted (`FASTLSP_MAX_SERVERS`) |
 | Open documents per language server | 128, least recently used is closed |
 | Diagnostics for files outside the workspace | 64 files |
 | Reference lines per `impact` call | 500 |
 | Symbols listed by `outline` | 200, innermost are omitted first |
-| Idle shutdown | 15 minutes |
-| Memory per language server process | 2 GiB, then the server is stopped |
+| Idle shutdown | 15 minutes (`FASTLSP_IDLE_TIMEOUT_SECS`) |
+| Memory per language server | 2 GiB including its child processes, then the server is stopped |
 
-The memory limit applies to the process fastlsp starts. Some servers run their work in a further child process, which is not counted.
+Each package of a monorepo takes one language server per language. If you work on more than six at a time, set `FASTLSP_MAX_SERVERS` (1 to 64) in the environment of the process that starts the daemon, for example the MCP client, and run `fastlsp stop` once. The memory limit applies to each server, so more servers can use more memory in total.
+
+A server is never stopped by these limits while it works on a request.
 
 ## Updates
 

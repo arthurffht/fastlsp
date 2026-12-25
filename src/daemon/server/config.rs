@@ -19,13 +19,20 @@ pub const MIN_IDLE_TIMEOUT_SECS: u64 = 30;
 /// Maximum allowed idle timeout in seconds (24 hours).
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 
-/// Default maximum number of concurrently warm `(manifest_root, language)` sessions.
-pub const DEFAULT_MAX_WORKSPACES: usize = 3;
+/// Environment variable overriding how many language servers are kept warm.
+pub const MAX_SERVERS_ENV_VAR: &str = "FASTLSP_MAX_SERVERS";
+
+/// Default maximum number of concurrently warm `(manifest_root, language)` sessions. Every
+/// package of a monorepo takes one.
+pub const DEFAULT_MAX_WORKSPACES: usize = 6;
+
+/// Highest number of warm language servers that can be configured.
+pub const MAX_MAX_SERVERS: usize = 64;
 
 /// Default idle timeout before evicting inactive workspaces and shutting down the daemon.
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS);
 
-/// Default per-child language server RSS watchdog threshold (2 GiB).
+/// Default memory limit of one language server including its child processes (2 GiB).
 pub const DEFAULT_MAX_CHILD_RSS_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Environment variable overriding how many seconds requests wait for a language server to
@@ -42,6 +49,13 @@ pub fn parse_indexing_timeout_secs(raw: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(
         secs.clamp(1, MAX_INDEXING_TIMEOUT_SECS),
     ))
+}
+
+/// Parses and clamps an optional `FASTLSP_MAX_SERVERS` value. Missing or invalid values stand
+/// for `DEFAULT_MAX_WORKSPACES`.
+pub fn parse_max_servers(raw: Option<&str>) -> usize {
+    raw.and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_MAX_WORKSPACES, |max| max.clamp(1, MAX_MAX_SERVERS))
 }
 
 /// Parses and clamps an optional `FASTLSP_IDLE_TIMEOUT_SECS` value into a safe `Duration`.
@@ -71,6 +85,7 @@ pub struct DaemonConfig {
     /// Documents kept open per language server before the least recently used is closed.
     pub max_open_documents: usize,
     pub idle_ttl: Duration,
+    /// Memory a language server may use together with its child processes.
     pub max_child_rss_bytes: u64,
     pub log_dir: PathBuf,
     pub wait_limits: WaitLimits,
@@ -79,7 +94,7 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            max_workspaces: DEFAULT_MAX_WORKSPACES,
+            max_workspaces: parse_max_servers(std::env::var(MAX_SERVERS_ENV_VAR).ok().as_deref()),
             max_open_documents: DEFAULT_MAX_OPEN_DOCUMENTS,
             idle_ttl: resolve_idle_timeout_from_env(),
             max_child_rss_bytes: DEFAULT_MAX_CHILD_RSS_BYTES,
@@ -97,6 +112,16 @@ impl Default for DaemonConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_servers_env_parsing_defaults_and_clamps() {
+        for invalid in [None, Some(""), Some("many"), Some("-1"), Some("2.5")] {
+            assert_eq!(parse_max_servers(invalid), DEFAULT_MAX_WORKSPACES);
+        }
+        for (raw, max) in [("0", 1), (" 1 ", 1), ("12", 12), ("9999", MAX_MAX_SERVERS)] {
+            assert_eq!(parse_max_servers(Some(raw)), max);
+        }
+    }
 
     #[test]
     fn indexing_timeout_env_is_optional_and_clamped() {
