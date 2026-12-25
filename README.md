@@ -1,5 +1,5 @@
 <p>
-  <a href="https://arthurffht.github.io/fastlsp/">
+  <a href="https://capysys.github.io/fastlsp/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="site/logo-dark.svg">
       <img src="site/logo-light.svg" width="72" height="72" alt="fastlsp logo">
@@ -13,29 +13,29 @@ Keeps your language servers warm, so AI coding agents and editors get compiler-a
 
 One Rust binary: a background LSP daemon, an MCP server with four tools, and a CLI. It works with TypeScript, JavaScript, Python, Rust and Go through the language servers you already have installed.
 
-<a href="https://arthurffht.github.io/fastlsp/"><img src="site/media/fastlsp-v070-readme.gif" width="100%" alt="Speed race on fastapi/fastapi: fastlsp check on the edited file finishes in 1.37 s, pyright on the whole package in 10.27 s"></a>
+<a href="https://capysys.github.io/fastlsp/"><img src="site/media/fastlsp-v070-readme.gif" width="100%" alt="Speed race on fastapi/fastapi: fastlsp check on the edited file finishes in 1.37 s, pyright on the whole package in 10.27 s"></a>
 
-<sub><code>fastapi/fastapi</code>, same edit, same machine. <code>pyright</code> checks the whole package, fastlsp checks the edited file through a warm daemon. <a href="https://arthurffht.github.io/fastlsp/">Watch the clips with sound</a>.</sub>
+<sub><code>fastapi/fastapi</code>, same edit, same machine. <code>pyright</code> checks the whole package, fastlsp checks the edited file through a warm daemon. <a href="https://capysys.github.io/fastlsp/">Watch the clips with sound</a>.</sub>
 
 ## Install
 
 ```bash
-cargo install --git https://github.com/arthurffht/fastlsp
+cargo install --git https://github.com/capysys/fastlsp
 ```
 
-fastlsp is not on crates.io yet, so Cargo installs it from this repository. Prebuilt binaries follow the latest [GitHub release](https://github.com/arthurffht/fastlsp/releases) and are verified with SHA-256:
+fastlsp is not on crates.io yet, so Cargo installs it from this repository. Prebuilt binaries follow the latest [GitHub release](https://github.com/capysys/fastlsp/releases) and are verified with SHA-256:
 
 ```bash
 # Homebrew (macOS, Linux)
-brew install arthurffht/tap/fastlsp
+brew install capysys/tap/fastlsp
 
 # Install script (macOS, Linux)
-curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/capysys/fastlsp/main/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/capysys/fastlsp/main/install.ps1 | iex
 ```
 
 Then check which language servers it found:
@@ -147,4 +147,4 @@ fastlsp looks in the project first (`.venv`, `node_modules/.bin`), then on your 
 
 [MIT](LICENSE)
 
-<!-- mcp-name: io.github.arthurffht/fastlsp -->
+<!-- mcp-name: io.github.capysys/fastlsp -->

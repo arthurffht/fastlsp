@@ -25,10 +25,10 @@ use crate::error::{FastLspError, Result};
 /// Set to `1` or `true` to disable the passive update check in `doctor` and `ui`.
 pub const NO_UPDATE_CHECK_ENV: &str = "FASTLSP_NO_UPDATE_CHECK";
 
-const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/arthurffht/fastlsp/releases/latest";
-const DOWNLOAD_BASE_URL: &str = "https://github.com/arthurffht/fastlsp/releases/download";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/capysys/fastlsp/releases/latest";
+const DOWNLOAD_BASE_URL: &str = "https://github.com/capysys/fastlsp/releases/download";
 const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
-const BREW_UPGRADE_COMMAND: &str = "brew upgrade arthurffht/tap/fastlsp";
+const BREW_UPGRADE_COMMAND: &str = "brew upgrade capysys/tap/fastlsp";
 const BINARY_NAME: &str = if cfg!(windows) {
     "fastlsp.exe"
 } else {

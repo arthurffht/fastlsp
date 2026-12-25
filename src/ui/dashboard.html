@@ -333,7 +333,7 @@ dialog button + button:hover { background: var(--error); color: var(--bg); }
     if (s.total_calls) lines.push("Median latency: " + ms(s.median_latency_ms) + " (last " + plural(s.recent_calls.length, "call") + ")");
     if (hasTokens(s)) lines.push("Tokens saved: " + int(s.total_tokens_saved) + " (" + bytes(s.total_baseline_bytes) + " of source, " + bytes(s.comparable_output_bytes) + " returned)");
     if (hasTime(s)) lines.push("Time saved: " + span(s.total_saved_ms) + " vs measured CLI baseline");
-    return lines.concat("https://github.com/arthurffht/fastlsp").join("\n");
+    return lines.concat("https://github.com/capysys/fastlsp").join("\n");
   }
   $("copy").onclick = function () {
     var b = this;

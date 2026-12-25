@@ -103,7 +103,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
-- **`fastlsp update`**: installs the latest GitHub release for the current platform after verifying it against `SHA256SUMS.txt`, stops the running daemon, and swaps the binary atomically with rollback on failure. `fastlsp update --check` only reports whether an update is available. Homebrew installs are directed to `brew upgrade arthurffht/tap/fastlsp`.
+- **`fastlsp update`**: installs the latest GitHub release for the current platform after verifying it against `SHA256SUMS.txt`, stops the running daemon, and swaps the binary atomically with rollback on failure. `fastlsp update --check` only reports whether an update is available. Homebrew installs are directed to `brew upgrade capysys/tap/fastlsp`.
 - **Passive update notice** in `fastlsp doctor` and the `fastlsp ui` header, checked at most once every 24 hours. Set `FASTLSP_NO_UPDATE_CHECK=1` to disable it.
 - **`fastlsp stop`**: alias for `fastlsp daemon --stop`.
 

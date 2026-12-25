@@ -7,7 +7,7 @@ Thank you for your interest in contributing to `fastlsp`. This project follows a
 Install a recent stable Rust toolchain via `rustup` with `rustfmt` and `clippy` components enabled. The oldest supported version is `rust-version` in `Cargo.toml`, and CI checks that the code compiles with it.
 
 ```bash
-git clone https://github.com/arthurffht/fastlsp.git
+git clone https://github.com/capysys/fastlsp.git
 cd fastlsp
 cargo test --all-targets
 ```

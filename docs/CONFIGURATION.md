@@ -187,7 +187,7 @@ A server is never stopped by these limits while it works on a request.
 
 ## Updates
 
-`fastlsp update` downloads the latest GitHub release for your platform, verifies it against `SHA256SUMS.txt`, stops the daemon and replaces the binary. It needs `curl` and `tar`, which Windows, macOS and most Linux distributions include. Restart connected MCP clients afterwards so they load the new version. Homebrew installs are left alone; use `brew upgrade arthurffht/tap/fastlsp`.
+`fastlsp update` downloads the latest GitHub release for your platform, verifies it against `SHA256SUMS.txt`, stops the daemon and replaces the binary. It needs `curl` and `tar`, which Windows, macOS and most Linux distributions include. Restart connected MCP clients afterwards so they load the new version. Homebrew installs are left alone; use `brew upgrade capysys/tap/fastlsp`.
 
 On Windows the previous binary stays as `fastlsp.exe.old` until the next time fastlsp starts.
 

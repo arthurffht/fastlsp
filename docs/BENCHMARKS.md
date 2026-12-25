@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measurements of fastlsp 0.7.0 on four repositories, taken with [`scripts/bench-v070.mjs`](https://github.com/arthurffht/fastlsp/blob/main/scripts/bench-v070.mjs). The tables are rounded from the raw samples in [`bench/v070-windows.json`](https://github.com/arthurffht/fastlsp/blob/main/bench/v070-windows.json). Results of older versions are [listed separately](#older-results).
+Measurements of fastlsp 0.7.0 on four repositories, taken with [`scripts/bench-v070.mjs`](https://github.com/capysys/fastlsp/blob/main/scripts/bench-v070.mjs). The tables are rounded from the raw samples in [`bench/v070-windows.json`](https://github.com/capysys/fastlsp/blob/main/bench/v070-windows.json). Results of older versions are [listed separately](#older-results).
 
 In short: after an edit, fastlsp answers faster than `pyright` and `tsc`, and slower than an incremental `cargo check`. Repeated questions about unchanged files take a few milliseconds over MCP.
 
@@ -22,7 +22,7 @@ In short: after an edit, fastlsp answers faster than `pyright` and `tsc`, and sl
 
 | Repository | Commit | Checked and edited | `outline` | `impact` |
 | --- | --- | --- | --- | --- |
-| `arthurffht/fastlsp` | `9300462`, modified | `src/error.rs` | `src/cli.rs` | `src/error.rs FastLspError` |
+| `capysys/fastlsp` | `9300462`, modified | `src/error.rs` | `src/cli.rs` | `src/error.rs FastLspError` |
 | `BurntSushi/ripgrep` | `496a9db` | `crates/searcher/src/lib.rs` | `crates/searcher/src/searcher/mod.rs` | `crates/searcher/src/searcher/mod.rs Searcher` |
 | `fastapi/fastapi` | `1144dfe` | `fastapi/applications.py` | `fastapi/applications.py` | `fastapi/routing.py APIRouter` |
 | `honojs/hono` | `4e045df` | `src/context.ts` | `src/context.ts` | `src/router.ts match` |
@@ -94,7 +94,7 @@ It stops the running daemon before each repository, keeps its calls out of your 
 
 ## Go
 
-`go` and `gopls` were not installed on this machine, so there are no Go results. [`scripts/verify-gopls.mjs`](https://github.com/arthurffht/fastlsp/blob/main/scripts/verify-gopls.mjs) is prepared but has not run against a real `gopls` yet. It creates a small Go module, checks the answers of `doctor`, `check`, `impact` and `outline`, and times them:
+`go` and `gopls` were not installed on this machine, so there are no Go results. [`scripts/verify-gopls.mjs`](https://github.com/capysys/fastlsp/blob/main/scripts/verify-gopls.mjs) is prepared but has not run against a real `gopls` yet. It creates a small Go module, checks the answers of `doctor`, `check`, `impact` and `outline`, and times them:
 
 ```bash
 go install golang.org/x/tools/gopls@latest
@@ -105,7 +105,7 @@ Without `go` or `gopls` it measures nothing and exits with code 2.
 
 ## Older results
 
-These numbers were not measured again in this run and should not be mixed with the tables above. [`bench/RESULTS.md`](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md) has their details.
+These numbers were not measured again in this run and should not be mixed with the tables above. [`bench/RESULTS.md`](https://github.com/capysys/fastlsp/blob/main/bench/RESULTS.md) has their details.
 
 | Measurement | Version | Baseline | fastlsp |
 | --- | --- | ---: | ---: |

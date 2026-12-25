@@ -1,8 +1,8 @@
 # fastlsp installer for Windows (x64 & ARM64)
-# Usage: irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/capysys/fastlsp/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 
-$Repo = 'arthurffht/fastlsp'
+$Repo = 'capysys/fastlsp'
 $InstallDir = if ($env:FASTLSP_INSTALL_DIR) {
     $env:FASTLSP_INSTALL_DIR
 } else {

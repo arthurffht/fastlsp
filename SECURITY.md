@@ -14,7 +14,7 @@
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Report vulnerabilities privately with GitHub's [private vulnerability reporting](https://github.com/arthurffht/fastlsp/security/advisories/new) (**Security** → **Advisories** → **Report a vulnerability**). Only the maintainers can read the report. Include:
+Report vulnerabilities privately with GitHub's [private vulnerability reporting](https://github.com/capysys/fastlsp/security/advisories/new) (**Security** → **Advisories** → **Report a vulnerability**). Only the maintainers can read the report. Include:
 
 - Affected version, OS, and component (daemon, MCP server, CLI, or local dashboard)
 - Minimal reproduction steps or proof-of-concept

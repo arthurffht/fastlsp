@@ -33,7 +33,7 @@ All numbers in this report are measured directly on real hardware using `fastlsp
 
 | Target | Repository | Language | Pinned Commit SHA | Environment | Status |
 | --- | --- | --- | --- | --- | --- |
-| `self` | `arthurffht/fastlsp` | Rust | `a651e74491acbce971b3135ac1b8b490021dee7d` | Windows x86_64 | Measured |
+| `self` | `capysys/fastlsp` | Rust | `a651e74491acbce971b3135ac1b8b490021dee7d` | Windows x86_64 | Measured |
 | `ripgrep` | `BurntSushi/ripgrep` | Rust | `496a9db8afade4e21334133af92fabff15f7cf4e` | Windows x86_64 | Measured |
 | `fastapi` | `fastapi/fastapi` | Python | `7cc661ea2f63568045e62e654fb1f5dc7beabc71` | Linux 6.12 x86_64 | Measured |
 | `zod` | `colinhacks/zod` | TypeScript | `43ef1883df72bf73116cd49c5f9e5be057a6ced1` | Linux 6.12 x86_64 | Measured |

@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
 # fastlsp installer for macOS and Linux (x86_64 & arm64)
-# Usage: curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/capysys/fastlsp/main/install.sh | sh
 set -eu
 
-REPO="arthurffht/fastlsp"
+REPO="capysys/fastlsp"
 INSTALL_DIR="${FASTLSP_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() {

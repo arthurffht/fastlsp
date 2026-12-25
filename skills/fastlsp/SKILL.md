@@ -4,7 +4,7 @@ description: Get compiler-accurate diagnostics, references, type signatures and 
 license: MIT
 compatibility: Requires the fastlsp binary and an installed language server for the project's language (vtsls, typescript-language-server, basedpyright, pyright, rust-analyzer or gopls).
 metadata:
-  repository: https://github.com/arthurffht/fastlsp
+  repository: https://github.com/capysys/fastlsp
 ---
 
 # fastlsp
