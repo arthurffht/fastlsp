@@ -20,10 +20,10 @@ One Rust binary: a background LSP daemon, an MCP server with four tools, and a C
 ## Install
 
 ```bash
-cargo install --git https://github.com/capysys/fastlsp
+cargo install fastlsp
 ```
 
-fastlsp is not on crates.io yet, so Cargo installs it from this repository. Prebuilt binaries follow the latest [GitHub release](https://github.com/capysys/fastlsp/releases) and are verified with SHA-256:
+`cargo install fastlsp` installs the crate published on [crates.io](https://crates.io/crates/fastlsp). Prebuilt binaries follow the latest [GitHub release](https://github.com/capysys/fastlsp/releases) and are verified with SHA-256:
 
 ```bash
 # Homebrew (macOS, Linux)
