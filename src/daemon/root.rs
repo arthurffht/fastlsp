@@ -468,6 +468,15 @@ const MAX_BROKEN_LINKS: usize = 40;
 /// counts as the place it points to. Only what comes after the last existing entry is taken
 /// literally.
 fn resolve_nonexistent_path(path: &Path) -> Option<PathBuf> {
+    resolve_nonexistent_path_with(path, |link| fs::read_link(link))
+}
+
+/// Tests pass their own `read_link`, because Windows does not create every link that may be
+/// stored on a disk.
+fn resolve_nonexistent_path_with(
+    path: &Path,
+    read_link: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Option<PathBuf> {
     // Unlike other systems, Windows removes `..` before it looks at any link.
     #[cfg(windows)]
     let mut remaining = lexically_normalize(path)?;
@@ -508,7 +517,7 @@ fn resolve_nonexistent_path(path: &Path) -> Option<PathBuf> {
                 }
                 if let Ok(existing) = fs::canonicalize(&resolved) {
                     resolved = existing;
-                } else if let Ok(target) = fs::read_link(&resolved) {
+                } else if let Ok(target) = read_link(&resolved) {
                     broken_links += 1;
                     if broken_links > MAX_BROKEN_LINKS {
                         return None;
@@ -1046,20 +1055,65 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
-        for (name, target) in [
-            ("inner", r"..\outside\C:src\missing.py"),
-            ("last", r"..\outside\C:missing.py"),
-            ("first", r"C:src\missing.py"),
+        // Neither the checkout nor the current directory has to be on this drive.
+        let (drive, below_root) = ws.to_str().unwrap().split_at(2);
+        assert!(drive.ends_with(':') && below_root.starts_with('\\'));
+        let link = ws.join("link");
+
+        // Links that contain such a path as it is. This needs no privilege, so it always runs.
+        for target in [
+            format!(r"{drive}src\missing.py"),
+            format!("{drive}missing.py"),
+            format!(r"{drive}..\missing.py"),
+            r"Q:src\missing.py".to_string(),
+            format!(r"..\outside\{drive}src\missing.py"),
+            format!(r"..\outside\{drive}missing.py"),
+        ] {
+            let read_link = |path: &Path| {
+                if path.ends_with("link") {
+                    Ok(PathBuf::from(&target))
+                } else {
+                    fs::read_link(path)
+                }
+            };
+            for path in [link.clone(), link.join("below.py")] {
+                let resolved = resolve_nonexistent_path_with(&path, read_link);
+                assert_eq!(resolved, None, "{target}");
+            }
+        }
+
+        // Windows itself replaces a drive-relative target when it creates a link: by the
+        // absolute path, seen from the current directory that this process has on the drive.
+        let current = std::path::absolute(format!("{drive}.")).unwrap();
+        let up = r"..\".repeat(current.components().count());
+        let to_ws = format!("{drive}{up}{}", &below_root[1..]);
+        for (name, target, is_inside) in [
+            ("inner", format!(r"..\outside\{drive}src\missing.py"), false),
+            ("last", format!(r"..\outside\{drive}missing.py"), false),
+            ("current", format!(r"{drive}src\missing.py"), false),
+            ("outside", format!(r"{to_ws}\..\outside\missing.py"), false),
+            ("inside", format!(r"{to_ws}\missing.py"), true),
         ] {
             let link = ws.join(name);
-            // Needs a privilege that not every user has.
-            if let Err(err) = std::os::windows::fs::symlink_file(target, &link) {
-                eprintln!("skipped: {err}");
+            if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+                // Needs a privilege that not every user has, but the runners of the CI do.
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{err}");
+                eprintln!("skipped the links created by Windows: {err}");
                 return;
             }
-            assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
-            assert_eq!(resolve_nonexistent_path(&link), None, "{target}");
-            assert_escape(&link, &ws);
+            let stored = fs::read_link(&link).unwrap();
+            if target.starts_with(drive) {
+                assert_eq!(stored, std::path::absolute(&target).unwrap(), "{target}");
+            } else {
+                assert_eq!(stored, Path::new(&target));
+                assert_eq!(resolve_nonexistent_path(&link), None, "{target}");
+            }
+            if is_inside {
+                assert_eq!(stored, ws.join("missing.py"));
+                assert_missing(&link, &ws);
+            } else {
+                assert_escape(&link, &ws);
+            }
         }
     }
 
