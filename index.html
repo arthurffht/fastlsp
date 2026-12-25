@@ -7,13 +7,13 @@
 <meta name="description" content="One Rust binary that keeps your language servers running between calls. Diagnostics, references, types and outlines for AI coding agents and editors, over MCP or the command line.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#09090B">
-<link rel="canonical" href="https://arthurffht.github.io/fastlsp/">
+<link rel="canonical" href="https://capysys.github.io/fastlsp/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="fastlsp">
-<meta property="og:url" content="https://arthurffht.github.io/fastlsp/">
+<meta property="og:url" content="https://capysys.github.io/fastlsp/">
 <meta property="og:title" content="fastlsp: language servers, kept warm">
 <meta property="og:description" content="A persistent LSP daemon, MCP server and CLI in one Rust binary. MIT licensed.">
-<meta property="og:image" content="https://arthurffht.github.io/fastlsp/media/poster-speed.jpg">
+<meta property="og:image" content="https://capysys.github.io/fastlsp/media/poster-speed.jpg">
 <meta property="og:image:width" content="1920">
 <meta property="og:image:height" content="1080">
 <meta property="og:image:alt" content="fastlsp check on the edited file: 1.37 s. pyright on the whole fastapi package: 10.27 s. 7.5 times faster.">
@@ -288,7 +288,7 @@ footer { border-top: 1px solid var(--line); }
       <a href="#benchmarks">Benchmarks</a>
       <a href="#mcp">MCP and CLI</a>
       <a href="#install">Install</a>
-      <a class="gh" href="https://github.com/arthurffht/fastlsp">GitHub</a>
+      <a class="gh" href="https://github.com/capysys/fastlsp">GitHub</a>
     </nav>
   </div>
 </header>
@@ -301,11 +301,11 @@ footer { border-top: 1px solid var(--line); }
     <p class="lede">fastlsp is one Rust binary that keeps your language servers running between calls. AI coding agents and editors ask it for diagnostics, references and types over MCP or the command line. The project loads on the first call, and later calls reuse it.</p>
     <div class="install">
       <div class="cmd">
-        <code id="cargo"><span>cargo install <span class="nb">--git</span></span> <span>https://github.com/arthurffht/fastlsp</span></code>
+        <code id="cargo"><span>cargo install <span class="nb">--git</span></span> <span>https://github.com/capysys/fastlsp</span></code>
         <button type="button" data-copy="cargo">Copy</button>
       </div>
       <div class="after">
-        <a class="btn" href="https://github.com/arthurffht/fastlsp">View on GitHub</a>
+        <a class="btn" href="https://github.com/capysys/fastlsp">View on GitHub</a>
         <a class="alt" href="#install">Other installs</a>
       </div>
     </div>
@@ -393,7 +393,7 @@ footer { border-top: 1px solid var(--line); }
 <section class="ref" id="benchmarks">
   <div class="wrap">
     <h2>Benchmarks</h2>
-    <p>Each row names the command, the repository and the version it was measured with. Methods, hardware and older runs are in <a href="https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md">bench/RESULTS.md</a>.</p>
+    <p>Each row names the command, the repository and the version it was measured with. Methods, hardware and older runs are in <a href="https://github.com/capysys/fastlsp/blob/main/bench/RESULTS.md">bench/RESULTS.md</a>.</p>
     <table class="bench">
       <thead><tr><th scope="col">Task</th><th scope="col">Baseline</th><th scope="col">fastlsp</th><th scope="col">Change</th><th scope="col">Measured with</th></tr></thead>
       <tbody>
@@ -511,26 +511,26 @@ fastlsp outline src/router.ts</pre>
     <div class="ways">
       <div class="way">
         <h3>Cargo<small>From source, Rust 1.85 or newer</small></h3>
-        <pre id="i1">cargo install <span class="nb">--git</span> https://github.com/arthurffht/fastlsp</pre>
+        <pre id="i1">cargo install <span class="nb">--git</span> https://github.com/capysys/fastlsp</pre>
         <button type="button" data-copy="i1" aria-label="Copy the Cargo command">Copy</button>
       </div>
       <div class="way">
         <h3>Windows<small>PowerShell</small></h3>
-        <pre id="i3">irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex</pre>
+        <pre id="i3">irm https://raw.githubusercontent.com/capysys/fastlsp/main/install.ps1 | iex</pre>
         <button type="button" data-copy="i3" aria-label="Copy the Windows command">Copy</button>
       </div>
       <div class="way">
         <h3>macOS and Linux<small>Shell</small></h3>
-        <pre id="i4">curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh</pre>
+        <pre id="i4">curl -fsSL https://raw.githubusercontent.com/capysys/fastlsp/main/install.sh | sh</pre>
         <button type="button" data-copy="i4" aria-label="Copy the macOS and Linux command">Copy</button>
       </div>
       <div class="way">
         <h3>Homebrew<small>macOS and Linux</small></h3>
-        <pre id="i2">brew install arthurffht/tap/fastlsp</pre>
+        <pre id="i2">brew install capysys/tap/fastlsp</pre>
         <button type="button" data-copy="i2" aria-label="Copy the Homebrew command">Copy</button>
       </div>
     </div>
-    <p class="note">The scripts check the SHA-256 of the archive they download. The archives are on <a href="https://github.com/arthurffht/fastlsp/releases">GitHub Releases</a>, and <code>fastlsp update</code> installs later ones. Run <code>fastlsp doctor</code> in your project to see which language servers it found.</p>
+    <p class="note">The scripts check the SHA-256 of the archive they download. The archives are on <a href="https://github.com/capysys/fastlsp/releases">GitHub Releases</a>, and <code>fastlsp update</code> installs later ones. Run <code>fastlsp doctor</code> in your project to see which language servers it found.</p>
   </div>
 </section>
 
@@ -540,8 +540,8 @@ fastlsp outline src/router.ts</pre>
   <div class="wrap foot">
     <a class="lockup" href="#top" aria-label="fastlsp, back to top"><img src="logo-dark.svg" width="64" height="64" alt="">fastlsp</a>
     <ul>
-      <li><a href="https://github.com/arthurffht/fastlsp">github.com/arthurffht/fastlsp</a></li>
-      <li><a href="https://github.com/arthurffht/fastlsp/blob/main/LICENSE">MIT license</a></li>
+      <li><a href="https://github.com/capysys/fastlsp">github.com/capysys/fastlsp</a></li>
+      <li><a href="https://github.com/capysys/fastlsp/blob/main/LICENSE">MIT license</a></li>
       <li><a href="llms.txt">llms.txt</a></li>
     </ul>
   </div>

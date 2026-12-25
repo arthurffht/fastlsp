@@ -4,11 +4,11 @@
 
 ## Install
 
-- Cargo: `cargo install --git https://github.com/arthurffht/fastlsp` (not on crates.io yet)
-- Homebrew: `brew install arthurffht/tap/fastlsp`
-- macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh`
-- Windows (PowerShell): `irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex`
-- Prebuilt archives with SHA-256 checksums: https://github.com/arthurffht/fastlsp/releases
+- Cargo: `cargo install --git https://github.com/capysys/fastlsp` (not on crates.io yet)
+- Homebrew: `brew install capysys/tap/fastlsp`
+- macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/capysys/fastlsp/main/install.sh | sh`
+- Windows (PowerShell): `irm https://raw.githubusercontent.com/capysys/fastlsp/main/install.ps1 | iex`
+- Prebuilt archives with SHA-256 checksums: https://github.com/capysys/fastlsp/releases
 
 Run `fastlsp doctor` afterwards. It lists the language servers it found and the state of the daemon. No configuration file is needed.
 
@@ -64,7 +64,7 @@ Exit codes: 0 success, 1 error, 2 invalid arguments, 3 incomplete result because
 
 ## Links
 
-- [Repository](https://github.com/arthurffht/fastlsp)
-- [Configuration](https://github.com/arthurffht/fastlsp/blob/main/docs/CONFIGURATION.md)
-- [Benchmark results](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md)
-- [Security policy](https://github.com/arthurffht/fastlsp/blob/main/SECURITY.md)
+- [Repository](https://github.com/capysys/fastlsp)
+- [Configuration](https://github.com/capysys/fastlsp/blob/main/docs/CONFIGURATION.md)
+- [Benchmark results](https://github.com/capysys/fastlsp/blob/main/bench/RESULTS.md)
+- [Security policy](https://github.com/capysys/fastlsp/blob/main/SECURITY.md)
