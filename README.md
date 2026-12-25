@@ -61,7 +61,7 @@ No configuration file is needed.
 - **Repeat check:** `tsc --noEmit` against `fastlsp check` on an unchanged file through a warm daemon. The same check on a Rust file in this repository took 20.5 ms on Windows 11 with 0.1.0.
 - **MCP schema:** 1,475 characters for all four tools, about 369 tokens.
 - **Daemon status:** 18.7 ms with 0.7.0 on Windows 11. This is `fastlsp daemon --status`, median of 31 runs with process start included. It measures the daemon answering, not a project check.
-- **Binary:** 1,927,680 bytes on Windows x64 (~1.9 MB). The test suite has 275 passing tests.
+- **Binary:** 1,743,360 bytes on Windows x64 (~1.7 MB). The test suite has 275 passing tests.
 
 Run `fastlsp bench` to measure your own project. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the full 0.7.0 results, hardware and commands. Whole-task runs and older versions are in [bench/RESULTS.md](bench/RESULTS.md).
 

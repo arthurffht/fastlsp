@@ -66,7 +66,7 @@ Exit codes: 0 success, 1 error, 2 invalid arguments, 3 incomplete result because
 - Check after an edit, `honojs/hono` at `4e045df`: `tsc --noEmit -p tsconfig.build.json` 1.60 s, `fastlsp check src/context.ts` 140.6 ms. 11.4x faster. Medians, measured with 0.7.0 on Windows 11.
 - Check after an edit, `fastapi/fastapi` at `1144dfe`, measured again with 0.7.0 on Windows 11: 8.88 s and 1.69 s. 5.3x faster.
 - Rust: an incremental `cargo check` is faster than fastlsp after an edit, 1.61 s against 2.38 s in this repository. Measured with 0.7.0 on Windows 11.
-- Binary: 1,927,680 bytes (Windows x64). Tests: 275 passing.
+- Binary: 1,743,360 bytes (Windows x64). Tests: 275 passing.
 
 ## Links
 
