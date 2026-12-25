@@ -1,0 +1,41 @@
+name: MCP Registry
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    name: Publish server.json to the MCP Registry
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          tag="$(curl --fail --location --silent --show-error --output /dev/null --write-out '%{url_effective}' \
+            https://github.com/modelcontextprotocol/registry/releases/latest)"
+          version="${tag##*/}"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${version}"
+          echo "mcp-publisher ${version}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output checksums.txt "$base_url/registry_${version#v}_checksums.txt"
+          grep " ${archive}\$" checksums.txt | sha256sum --check --strict -
+          tar -xzf "$archive" mcp-publisher
+          rm -f "$archive" checksums.txt
+          ./mcp-publisher --version
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Log in to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json
+        run: ./mcp-publisher publish server.json

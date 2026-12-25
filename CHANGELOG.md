@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
+### Changed
+
+- The README shows the MCP Registry name `mcp-name: io.github.capysys/fastlsp` as visible text, so the crates.io package can be verified by the Official MCP Registry.
+- `server.json` describes the crates.io package `fastlsp` and how to start the MCP server (`fastlsp mcp`).
+
 ## [0.7.0] - 2026-12-25
 
 ### Added

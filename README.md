@@ -147,4 +147,4 @@ fastlsp looks in the project first (`.venv`, `node_modules/.bin`), then on your 
 
 [MIT](LICENSE)
 
-<!-- mcp-name: io.github.capysys/fastlsp -->
+- Official MCP Registry: mcp-name: io.github.capysys/fastlsp
