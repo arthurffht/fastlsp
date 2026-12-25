@@ -1,6 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="fastlsp">
-  <title>fastlsp — AST Bracket Node</title>
-  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14" fill="#161B22" stroke="#262C36" stroke-width="1.5"/>
-  <path d="M23.5 15H13V49H23.5M40.5 15H51V49H40.5" fill="none" stroke="#E6EDF3" stroke-width="5" stroke-linejoin="miter"/>
-  <rect x="27" y="27" width="10" height="10" rx="2.5" fill="#10B981"/>
+  <title>fastlsp</title>
+  <polygon points="12.50,60.00 5.00,36.50 22.50,12.50 25.20,24.50 20.80,60.00" fill="#DC2F00"/>
+  <polygon points="23.00,60.00 27.60,18.00 40.00,2.00 45.60,27.00 39.80,60.00" fill="#FF8C00"/>
+  <polygon points="23.00,60.00 27.60,18.00 40.00,2.00 36.40,32.50 32.20,60.00" fill="#F04600"/>
+  <polygon points="42.00,60.00 47.40,28.50 58.50,17.50 56.50,40.50 50.80,60.00" fill="#FFB300"/>
+  <polygon points="27.50,60.00 30.80,39.50 39.80,25.50 41.80,40.50 36.80,60.00" fill="#FFF6D8"/>
 </svg>

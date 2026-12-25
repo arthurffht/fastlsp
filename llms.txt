@@ -1,23 +1,18 @@
 # fastlsp
 
-> Persistent polyglot LSP daemon and MCP server for coding agents. One static Rust binary (~1.8 MiB) exposing four compiler-accurate semantic tools (~268 schema tokens) over standard stdio MCP for Rust, TypeScript/JavaScript, Python, and Go using the language servers already installed on the machine.
+> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with four tools, and a CLI. It gives AI coding agents and editors diagnostics, references, types and outlines for TypeScript, JavaScript, Python, Rust and Go, using the language servers already installed on the machine. Version 0.7.0, MIT license.
 
 ## Install
 
-- macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh`
-- Windows (PowerShell): `irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex`
+- Cargo: `cargo install --git https://github.com/arthurffht/fastlsp` (not on crates.io yet)
 - Homebrew: `brew install arthurffht/tap/fastlsp`
+- macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.sh | sh`
+- Windows (PowerShell): `irm https://raw.githubusercontent.com/arthurffht/fastlsp/main/install.ps1 | iex`
+- Prebuilt archives with SHA-256 checksums: https://github.com/arthurffht/fastlsp/releases
 
-## Quick setup
+Run `fastlsp doctor` afterwards. It lists the language servers it found and the state of the daemon. No configuration file is needed.
 
-```bash
-fastlsp doctor               # verify detected language servers
-fastlsp install --dry-run    # preview MCP client config edits before writing
-fastlsp install              # configure supported clients with reversible .fastlsp.bak backups
-fastlsp ui                   # open the local savings and latency dashboard (127.0.0.1:4747)
-```
-
-## Universal MCP stdio configuration
+## MCP configuration (stdio)
 
 ```json
 {
@@ -30,26 +25,46 @@ fastlsp ui                   # open the local savings and latency dashboard (127
 }
 ```
 
-## Semantic MCP tools
+The schema of all four tools is 1,475 characters, about 369 tokens.
 
-- `check`: Instant diagnostics via warm LSP (errors first, up to 20). Parameters: `path` (string, optional; file or directory path, defaults to current working directory).
-- `impact`: References and call sites for a symbol via LSP (capped at 30). Parameters: `file` (string, required), `symbol` (string, required), `line_hint` (integer, optional).
-- `context`: Hover type signature, documentation, and definition for a symbol via LSP. Parameters: `file` (string, required), `symbol` (string, required), `line_hint` (integer, optional).
-- `outline`: Compact document symbols and line ranges for a file via LSP. Parameters: `file` (string, required).
+## MCP tools
 
-## Whole-task benchmark results (v0.4.0, 10-cycle agent loop)
+- `check`: diagnostics, errors first, up to 20. Arguments: `path` (optional file or directory, default is the working directory).
+- `impact`: references to a symbol, counted per file, production code first, then call sites (30 by default). Arguments: `file`, `symbol`, and optionally `line_hint`, `summary_only`, `path_filter`, `exclude`, `limit`, `offset`.
+- `context`: type signature, documentation and definition of a symbol. Arguments: `file`, `symbol`, and optionally `line_hint`.
+- `outline`: symbols in a file with line ranges. Arguments: `file`.
 
-- `fastapi` (`pyright`, 10 cycles `check` + `outline` + `impact`): `88.70s -> 1.41s` warm (**63.1x** faster; **23.4x** including 2.38s one-time cold start), `2,082,415 -> 50,958` tokens (**97.6%** reduction).
-- `zod` (`tsc --noEmit`, 10 cycles `check` + `outline` + `impact`): `107.44s -> 3.33s` warm (**32.3x** faster; **26.1x** including 0.78s one-time cold start), `1,018,465 -> 94,971` tokens (**90.7%** reduction).
+## CLI
 
-## Docs and benchmarks
+- `fastlsp check [path]`
+- `fastlsp impact <file> <symbol> [--summary-only] [--path-filter <pattern>] [--exclude <pattern>] [--limit <n>] [--offset <n>] [--line <n>]`
+- `fastlsp context <file> <symbol> [--line <n>]`
+- `fastlsp outline <file>`
+- `fastlsp doctor`, `fastlsp daemon --status`, `fastlsp stop`
+- `fastlsp hook --file <path>`: post-edit check, silent unless the file has errors
+- `fastlsp bench`, `fastlsp stats`, `fastlsp ui` (127.0.0.1:4747), `fastlsp update [--check]`
 
-- [Repository](https://github.com/arthurffht/fastlsp): Source code, issue tracker, and releases
-- [README](https://github.com/arthurffht/fastlsp/blob/main/README.md): Overview, quick start, and trade-offs
-- [Benchmark results](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md): Whole-task & single-call latency, token savings, hardware, and pinned commits
-- [Whole-task benchmark (Unix)](https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.sh): Reproduce the 10-cycle agent loop on macOS/Linux
-- [Whole-task benchmark (Windows)](https://github.com/arthurffht/fastlsp/blob/main/bench/whole_task.ps1): Reproduce the 10-cycle agent loop on PowerShell
-- [Configuration guide](https://github.com/arthurffht/fastlsp/blob/main/docs/CONFIGURATION.md): Client configs (JSON/TOML), overrides, and daemon settings
-- [Security Policy](https://github.com/arthurffht/fastlsp/blob/main/SECURITY.md): Supported versions, private vulnerability reporting, and security boundaries
-- [Threat Model](https://github.com/arthurffht/fastlsp/blob/main/docs/SECURITY.md): Local-only execution model, IPC isolation, and workspace confinement
-- [Release v0.6.0](https://github.com/arthurffht/fastlsp/releases/tag/v0.6.0): Prebuilt binaries and `SHA256SUMS.txt`
+Exit codes: 0 success, 1 error, 2 invalid arguments, 3 incomplete result because the language server is still indexing.
+
+## Language servers, in order of preference
+
+- TypeScript, JavaScript: `vtsls`, `typescript-language-server`
+- Python: `basedpyright`, `pyright`
+- Rust: `rust-analyzer`
+- Go: `gopls`
+
+## Benchmarks
+
+- Check after an edit, `fastapi/fastapi`: `pyright fastapi` (whole package) 10.27 s, `fastlsp check fastapi/applications.py` (edited file, warm daemon) 1.37 s. 7.5x faster, 8.90 s saved. Recorded with 0.6.0 on Windows 11.
+- References to `match`, `honojs/hono` at `4e045df`: `git grep -nw match -- src` 11,115 tokens, `fastlsp impact src/router.ts match --summary-only` 169 tokens, 98.5% fewer. 16 references across 12 files. Measured with 0.7.0, `o200k_base` encoding.
+- Repeat TypeScript check, `colinhacks/zod`, file unchanged: `tsc --noEmit` (whole project) 11.67 s, `fastlsp check` (one file, warm daemon) 84.1 ms. 138.8x faster. Measured with 0.1.0 on Linux.
+- Repeat Rust check, this repository, file unchanged: 20.5 ms. Measured with 0.1.0 on Windows 11.
+- Daemon status round trip, process start included: 18.7 ms median of 31 runs. Measured with 0.7.0 on Windows 11.
+- Binary: 1,743,360 bytes (Windows x64). Tests: 275 passing.
+
+## Links
+
+- [Repository](https://github.com/arthurffht/fastlsp)
+- [Configuration](https://github.com/arthurffht/fastlsp/blob/main/docs/CONFIGURATION.md)
+- [Benchmark results](https://github.com/arthurffht/fastlsp/blob/main/bench/RESULTS.md)
+- [Security policy](https://github.com/arthurffht/fastlsp/blob/main/SECURITY.md)
