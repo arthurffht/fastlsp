@@ -102,6 +102,8 @@ impl PendingSync {
 #[derive(Debug)]
 struct TrackedDocument {
     snapshot: FileSnapshot,
+    /// Value of the change counter when this version was sent.
+    seen_changes: u64,
     /// Value of the use counter when the document was last requested.
     last_used: u64,
 }
@@ -119,6 +121,8 @@ pub struct DocumentSyncState {
     documents: HashMap<PathBuf, TrackedDocument>,
     max_open: usize,
     uses: u64,
+    /// Number of times the server was told about changes of other files.
+    changes: u64,
 }
 
 impl Default for DocumentSyncState {
@@ -137,6 +141,7 @@ impl DocumentSyncState {
             documents: HashMap::new(),
             max_open: max_open.max(1),
             uses: 0,
+            changes: 0,
         }
     }
 
@@ -150,11 +155,18 @@ impl DocumentSyncState {
         let size = meta.len();
         let uri = path_to_uri(&path)?;
 
-        let action = match self.documents.get(&path).map(|doc| doc.snapshot) {
-            Some(prev) if prev.mtime == mtime && prev.size == size => SyncAction::Unchanged {
-                uri,
-                version: prev.version,
-            },
+        let tracked = self.documents.get(&path);
+        // These servers only report on a new version of a document for certain. Without one,
+        // there is no telling their old report from one that takes other files into account.
+        let outdated = matches!(language, Language::Python | Language::Go)
+            && tracked.is_some_and(|doc| doc.seen_changes != self.changes);
+        let action = match tracked.map(|doc| doc.snapshot) {
+            Some(prev) if prev.mtime == mtime && prev.size == size && !outdated => {
+                SyncAction::Unchanged {
+                    uri,
+                    version: prev.version,
+                }
+            }
             Some(prev) => SyncAction::Change {
                 uri,
                 version: prev.version.saturating_add(1),
@@ -199,10 +211,41 @@ impl DocumentSyncState {
         };
         let document = TrackedDocument {
             snapshot,
+            seen_changes: self.changes,
             last_used: self.uses,
         };
         self.documents.insert(pending.path.clone(), document);
         snapshot
+    }
+
+    /// Records that the server was told about a change of a file other than the requested one.
+    pub fn note_change(&mut self) {
+        self.changes += 1;
+    }
+
+    /// Returns the open documents other than `requested` whose files have changed. Servers
+    /// ignore the files of open documents, so they have to be sent as well.
+    pub fn outdated_documents(&self, requested: &Path) -> Vec<PathBuf> {
+        let changed = |path: &Path, snapshot: &FileSnapshot| {
+            fs::metadata(path).is_ok_and(|meta| {
+                meta.len() != snapshot.size || meta.modified().is_ok_and(|at| at != snapshot.mtime)
+            })
+        };
+        self.documents
+            .iter()
+            .filter(|(path, doc)| *path != requested && changed(path, &doc.snapshot))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Returns true if the file at `path` is still the one that was sent last.
+    pub fn is_current(&self, path: &Path) -> bool {
+        self.documents.get(path).is_some_and(|doc| {
+            fs::metadata(path).is_ok_and(|meta| {
+                meta.len() == doc.snapshot.size
+                    && meta.modified().map_or(true, |at| at == doc.snapshot.mtime)
+            })
+        })
     }
 
     /// Returns the least recently used documents to close so that `pending` can be sent
@@ -324,6 +367,7 @@ impl WorkspaceWatcher {
     fn with_capacity(root: &Path, capacity: usize) -> Result<Self> {
         let pending = Arc::new(Mutex::new(PendingChanges::new(capacity)));
         let sink = Arc::clone(&pending);
+        let watched_root = root.to_path_buf();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
@@ -333,7 +377,7 @@ impl WorkspaceWatcher {
             };
             let mut pending = lock(&sink);
             for path in event.paths {
-                if !should_ignore_watched_path(&path) {
+                if !should_ignore_watched_path(&watched_root, &path) {
                     pending.record(path, change_type);
                 }
             }
@@ -365,6 +409,15 @@ impl WorkspaceWatcher {
             .collect()
     }
 
+    /// Returns true if source or configuration files changed since the last call of
+    /// [`Self::drain_pending`]. Other files, such as logs, do not affect any diagnostics.
+    pub fn has_relevant_changes(&self) -> bool {
+        lock(&self.pending)
+            .by_path
+            .keys()
+            .any(|path| is_relevant(path))
+    }
+
     /// Returns true once more paths changed than can be remembered. The language server
     /// can then no longer be told what changed and has to load the workspace again.
     pub fn overflowed(&self) -> bool {
@@ -386,7 +439,17 @@ fn map_event_kind(kind: &EventKind) -> Option<FileChangeType> {
     }
 }
 
-fn should_ignore_watched_path(path: &Path) -> bool {
+fn is_relevant(path: &Path) -> bool {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    Language::from_path(path).is_ok()
+        || matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work"))
+}
+
+/// Returns true for files that tools generate or that belong to dependencies.
+///
+/// Only looks at the part of `path` below `root`: the workspace itself may well be in a directory
+/// called `build`.
+fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
     const IGNORED_DIRS: &[&str] = &[
         ".git",
         "node_modules",
@@ -394,15 +457,22 @@ fn should_ignore_watched_path(path: &Path) -> bool {
         ".venv",
         "venv",
         "__pycache__",
-        "dist",
-        "build",
         ".next",
     ];
-    path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| IGNORED_DIRS.contains(&s))
-    })
+    /// Contain generated files in most projects, but modules in some.
+    const OUTPUT_DIRS: &[&str] = &["dist", "build"];
+
+    let has_dir = |names: &[&str]| {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        relative
+            .components()
+            .any(|c| c.as_os_str().to_str().is_some_and(|s| names.contains(&s)))
+    };
+    let is_module = matches!(
+        Language::from_path(path),
+        Ok(Language::Rust | Language::Go | Language::Python)
+    );
+    has_dir(IGNORED_DIRS) || (has_dir(OUTPUT_DIRS) && !is_module)
 }
 
 #[cfg(test)]
@@ -580,6 +650,59 @@ mod tests {
         let retried = sync.diff_file(&file, Language::Rust).unwrap();
         assert!(matches!(lost.action, SyncAction::Change { version: 2, .. }));
         assert_eq!(lost, retried);
+    }
+
+    #[test]
+    fn only_directories_below_the_workspace_are_ignored() {
+        let ignored = |root: &str, path: &str| {
+            should_ignore_watched_path(Path::new(root), &Path::new(root).join(path))
+        };
+        for root in ["/home/me/app", "/home/me/build/app", "/target/dist/app"] {
+            for path in ["src/lib.rs", "Cargo.toml", "build.rs", "build/gen.rs"] {
+                assert!(!ignored(root, path), "{root}/{path}");
+            }
+            for path in [
+                "target/debug/x.rs",
+                ".git/HEAD",
+                "dist/x.js",
+                "build/x.d.ts",
+            ] {
+                assert!(ignored(root, path), "{root}/{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn changes_of_other_files_outdate_reports_and_open_documents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (a, b) = (root.join("a.py"), root.join("b.py"));
+        let mut sync = DocumentSyncState::new();
+        for file in [&a, &b] {
+            fs::write(file, "x = 1\n").unwrap();
+            let open = sync.diff_file(file, Language::Python).unwrap();
+            sync.commit(&open, 0);
+        }
+        assert!(sync.outdated_documents(&a).is_empty());
+        assert!(sync.is_current(&b));
+
+        fs::write(&b, "x = 'changed'\n").unwrap();
+        assert_eq!(sync.outdated_documents(&a), std::slice::from_ref(&b));
+        assert!(sync.outdated_documents(&b).is_empty());
+        assert!(!sync.is_current(&b));
+
+        // The file itself is the same, but the report on it may not be.
+        sync.note_change();
+        let again = sync.diff_file(&a, Language::Python).unwrap();
+        assert!(matches!(
+            again.action,
+            SyncAction::Change { version: 2, .. }
+        ));
+        let other = sync.diff_file(&a, Language::TypeScript).unwrap();
+        assert!(matches!(other.action, SyncAction::Unchanged { .. }));
+        sync.commit(&again, 0);
+        let settled = sync.diff_file(&a, Language::Python).unwrap();
+        assert!(matches!(settled.action, SyncAction::Unchanged { .. }));
     }
 
     #[test]

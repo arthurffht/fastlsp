@@ -16,7 +16,7 @@ use crate::error::{FastLspError, Result};
 pub(super) struct SyncedDocument {
     /// Keeps the session from being evicted while the document is being queried.
     pub(super) session: SessionLease,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub(super) uri: String,
     /// Content read while syncing, or `None` when the document was already up to date.
     text: Option<String>,
@@ -63,10 +63,15 @@ impl DaemonState {
         let client = &session.client;
 
         let mut documents = session.documents.lock().await;
-        client
-            .did_change_watched_files(&session.take_watched_events())
-            .await?;
+        let events = session.take_watched_events();
+        client.did_change_watched_files(&events).await?;
+        if !events.is_empty() {
+            documents.note_change();
+        }
         session.close_deleted(&mut documents).await?;
+        session
+            .update_other_documents(&mut documents, &canonical_file)
+            .await?;
 
         // The session may cover several languages, so go by the file itself.
         let language = Language::from_path(&canonical_file)?;

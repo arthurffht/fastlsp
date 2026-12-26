@@ -13,8 +13,10 @@ use crate::daemon::registry::{
     default_global_config_path, load_global_config, parse_repo_config, resolve_server,
     GlobalConfig, RepoConfig, SearchPath,
 };
-use crate::daemon::root::{resolve_workspace_root, GitHeadWatcher, WorkspaceKey};
-use crate::daemon::sync::{DocumentSyncState, FileChangeType, WorkspaceWatcher};
+use crate::daemon::root::{
+    cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
+};
+use crate::daemon::sync::{DocumentSyncState, FileChangeType, SyncAction, WorkspaceWatcher};
 use crate::error::{DaemonError, Result};
 use crate::lsp::client::LspClient;
 use crate::lsp::uri::path_to_uri;
@@ -98,6 +100,18 @@ impl WorkspaceSession {
             .collect()
     }
 
+    /// Returns true if changes of files that are not open are noticed.
+    pub(super) fn watches_files(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    /// Returns true if files changed that the server has not been told about yet.
+    pub(super) fn has_unsent_changes(&self) -> bool {
+        self.watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.has_relevant_changes() || watcher.overflowed())
+    }
+
     /// Sends `didClose` for `path` and forgets the document and its diagnostics.
     pub(super) async fn close_document(
         &self,
@@ -117,6 +131,32 @@ impl WorkspaceSession {
     pub(super) async fn close_deleted(&self, documents: &mut DocumentSyncState) -> Result<()> {
         for path in documents.deleted_files() {
             self.close_document(documents, &path).await?;
+            documents.note_change();
+        }
+        Ok(())
+    }
+
+    /// Sends the new content of open documents other than `requested` that changed on disk.
+    pub(super) async fn update_other_documents(
+        &self,
+        documents: &mut DocumentSyncState,
+        requested: &Path,
+    ) -> Result<()> {
+        for path in documents.outdated_documents(requested) {
+            let language = Language::from_path(&path)?;
+            let Ok(pending) = documents.diff_file(&path, language) else {
+                // Deleted right now or no longer text. The server can read it from disk.
+                self.close_document(documents, &path).await?;
+                documents.note_change();
+                continue;
+            };
+            if let SyncAction::Change { uri, version, text } = &pending.action {
+                let push_baseline = self.client.lock_diagnostics()?.revision();
+                self.client.did_change(uri, *version, text).await?;
+                documents.note_change();
+                documents.commit(&pending, push_baseline);
+                self.client.did_save(uri, text).await?;
+            }
         }
         Ok(())
     }
@@ -159,7 +199,11 @@ impl DaemonState {
 
         // Watch from the start: files may change while the server is loading them. Setting
         // up the watcher walks the whole tree on some platforms.
-        let root = key.manifest_root.clone();
+        let root = match key.language {
+            // The server loads all packages of the workspace, wherever it is started.
+            Language::Rust => cargo_workspace_root(&key.manifest_root),
+            _ => key.manifest_root.clone(),
+        };
         let watcher = tokio::task::spawn_blocking(move || WorkspaceWatcher::watch(&root).ok());
         // The server itself has to be started from a long-lived runtime thread, because
         // Linux ties its life to the thread that spawned it.

@@ -196,6 +196,28 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
     fallback_hit
 }
 
+/// Returns the root of the Cargo workspace around the package in `package_root`: the outermost
+/// directory of the same checkout with a manifest that declares one.
+///
+/// Members that such a manifest excludes are not recognized. For them, the result is only a
+/// directory that contains more than necessary.
+pub fn cargo_workspace_root(package_root: &Path) -> PathBuf {
+    let mut found = package_root;
+    for ancestor in package_root.ancestors() {
+        let manifest = fs::read_to_string(ancestor.join("Cargo.toml")).unwrap_or_default();
+        if manifest
+            .lines()
+            .any(|line| line.trim_start().starts_with("[workspace"))
+        {
+            found = ancestor;
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    found.to_path_buf()
+}
+
 /// Detects the enclosing Git repository or linked worktree by walking upward from `start_dir`.
 pub fn detect_git_worktree(start_dir: &Path) -> Option<GitWorktreeInfo> {
     for ancestor in start_dir.ancestors() {

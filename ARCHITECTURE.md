@@ -115,15 +115,17 @@ Built-in servers are looked for in these places:
 
 ## Knowing when an answer is complete
 
-Most servers answer while they are still loading, from whatever they know by then, and the answer looks complete. Two modules deal with that.
+Most servers answer while they are still loading, from whatever they know by then, and the answer looks complete. Every result of `check` therefore has a status, defined in `src/lsp/verdict.rs`: `complete`, `partial`, `stale` or `unavailable`. An unknown status counts as `partial`, and only `complete` may be shown as clean. Three modules decide which one it is.
 
 **`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, TypeScript servers with the end of a progress report. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go and 15 for the others (`FASTLSP_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
 
-**`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file.
+**`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults without a word, makes the result `partial`.
+
+**`src/lsp/compiler.rs`** runs the Rust compiler. `rust-analyzer` answers from its own analysis at once, but that lacks most compiler errors, such as those of the borrow checker. They come from `cargo check`, so fastlsp turns off the automatic runs of the server and requests one per check with `rust-analyzer/runFlycheck`. Concurrent checks share a run. The end of a cancelled run looks like that of a finished one, so after loading a project the first run only serves to outlast earlier ones. The server drops compiler errors without a location in the project. Its log contains them, and one that never became a diagnostic makes the result `partial`. The run covers the whole workspace: errors in other files are counted, and make the result for a file without errors `partial`, because the compiler may have stopped before it got there.
 
 Pyright and BasedPyright need more care. They analyze in slices, and after each one they publish diagnostics for every changed file. For files whose turn has not come yet, these are the old diagnostics under the new version. Only then do they announce by progress that they are not done. After such a report, `check` sends a request that no server knows. The error in return proves that an announcement would have arrived by now. If there is one, `check` waits for the end of the analysis.
 
-Files are always read from disk. `src/daemon/sync.rs` compares the modification time and size of a requested file with what the server has, and a file watcher reports other changes. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it. At most 128 documents stay open per server.
+Files are always read from disk. `src/daemon/sync.rs` compares the modification time and size of a requested file with what the server has, and a file watcher reports other changes. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it and is `partial`. If files change during a check, it starts over, up to three times. At most 128 documents stay open per server.
 
 ## Symbol lookup and impact
 

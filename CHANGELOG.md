@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Every result of `check` and `hook` states its status, `complete`, `partial`, `stale` or `unavailable`, and the scope it covers. Only `complete` is ever called clean. JSON output has the fields `status`, `reason` and `scope`.
+- `check` mentions errors in other files of a Rust workspace, such as callers of a changed function. JSON output has `errors_elsewhere` and `first_error_elsewhere`.
+- `scripts/truth-harness.mjs` compares `check` and `hook` with `cargo check`, `tsc` and `pyright`, by class of error.
+
+### Changed
+
+- `check` exits with 0 for `complete`, 3 for `partial` and `stale`, and 1 for `unavailable`. Errors in the code still exit with 0.
+- `hook` always prints a line with its status and uses the same exit codes. Before, it was silent and exited with 0 when the check was incomplete or failed, or the file was not supported.
+- For Rust, every `check` waits for a compiler run that began after the call. A repeated check of an unchanged file therefore takes longer than before.
+- Results of TypeScript servers that only push diagnostics are `partial`, because such servers do not say when they are done. `vtsls` and `typescript-language-server` are not affected.
+- The rules block of `install --with-rules` explains the statuses, and no longer calls diagnostics instant or a replacement for the project's own checker. `--with-rules` has to be run again to update it.
+
+### Fixed
+
+- `check` and `hook` no longer report a Rust file as clean when `rust-analyzer` has answered with its own hints but the compiler has not run yet.
+- `check` on a directory checks all of its source files. Before, it opened only one file for TypeScript, JavaScript and Python.
+- A broken `Cargo.toml`, `tsconfig.json` (including the files it extends) or Pyright configuration is reported instead of being ignored.
+- Compiler errors without a location in the project make a Rust result `partial` instead of being dropped.
+- Python and Go files are analyzed again after a change in a file they import.
+- Changes below directories named `build` or `dist` are noticed if the project itself is inside of such a directory, and for Rust, Go and Python sources also inside the project.
+- The end-to-end tests no longer stop the daemon of the user.
+
 ## [0.7.1] - 2026-12-25
 
 ### Changed
