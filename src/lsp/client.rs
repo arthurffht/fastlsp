@@ -81,7 +81,7 @@ const COMPILER_LOG_TARGET: &str = "flycheck";
 
 /// Request that no server implements. Servers have to reject requests starting with `$/` that
 /// they do not know, which makes it a cheap way to find out that they got this far.
-const BARRIER_REQUEST: &str = "$/fastlsp/barrier";
+pub(crate) const BARRIER_REQUEST: &str = "$/fastlsp/barrier";
 
 /// Server request announcing that all pulled diagnostics are outdated.
 const DIAGNOSTIC_REFRESH_METHOD: &str = "workspace/diagnostic/refresh";
@@ -612,7 +612,7 @@ impl LspClient {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let msg = line.trim();
-                        if msg.contains(COMPILER_LOG_TARGET) {
+                        if msg.contains(COMPILER_LOG_TARGET) || msg.contains(BARRIER_REQUEST) {
                             if let Some(connection) = &stderr_connection {
                                 if let Ok(mut log) = connection.compiler_log.lock() {
                                     log.on_line(msg);
@@ -776,10 +776,17 @@ impl LspClient {
     /// Waits until the server has handled everything it did before now, so that all of its
     /// messages about that have arrived. Returns false if it takes longer than `limit`.
     pub async fn wait_for_barrier(&self, limit: Duration) -> Result<bool> {
-        let reply = self.send_request_once(BARRIER_REQUEST, Value::Null, limit);
+        Ok(self.wait_for_numbered_barrier(limit).await?.is_some())
+    }
+
+    /// Like [`Self::wait_for_barrier`], but returns the id of the request, or `None` if it takes
+    /// longer than `limit`. Servers that log unknown requests mention it.
+    pub(crate) async fn wait_for_numbered_barrier(&self, limit: Duration) -> Result<Option<u64>> {
+        let id = self.next_request_id();
+        let reply = self.send_request_as(id, BARRIER_REQUEST, Value::Null, limit);
         match reply.await {
-            Ok(_) | Err(FastLspError::LspRpc { .. }) => Ok(true),
-            Err(FastLspError::Timeout(_)) => Ok(false),
+            Ok(_) | Err(FastLspError::LspRpc { .. }) => Ok(Some(id)),
+            Err(FastLspError::Timeout(_)) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -891,13 +898,27 @@ impl LspClient {
         }
     }
 
+    fn next_request_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     async fn send_request_once(
         &self,
         method: &str,
         params: Value,
         limit: Duration,
     ) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_request_as(self.next_request_id(), method, params, limit)
+            .await
+    }
+
+    async fn send_request_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
         let rx = self.connection.register(id)?;
         let message = json!({
             "jsonrpc": "2.0",
@@ -957,7 +978,25 @@ impl LspClient {
         .await
     }
 
-    pub async fn did_change(&self, uri: &str, version: i32, text: &str) -> Result<()> {
+    /// Replaces the content of a document, which so far ends at `replaced_end`, by `text`.
+    pub async fn did_change(
+        &self,
+        uri: &str,
+        version: i32,
+        replaced_end: Position,
+        text: &str,
+    ) -> Result<()> {
+        let mut change = json!({ "text": text });
+        // Without a range, `vtsls` 0.3.0 only replaces as many lines as the new text has. The rest
+        // of a longer old text stays, and may define what the new one is missing.
+        if self.capabilities.tsserver_requests
+            && self.capabilities.text_document_sync.change == DocumentChangeSync::Incremental
+        {
+            change["range"] = json!({
+                "start": { "line": 0, "character": 0 },
+                "end": replaced_end
+            });
+        }
         self.notify(
             "textDocument/didChange",
             json!({
@@ -965,9 +1004,7 @@ impl LspClient {
                     "uri": uri,
                     "version": version
                 },
-                "contentChanges": [{
-                    "text": text
-                }]
+                "contentChanges": [change]
             }),
         )
         .await

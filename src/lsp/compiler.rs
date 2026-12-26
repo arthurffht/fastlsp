@@ -10,11 +10,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio::time::timeout;
 
 use crate::error::{FastLspError, Result};
-use crate::lsp::client::LspClient;
+use crate::lsp::client::{LspClient, BARRIER_REQUEST};
 use crate::lsp::readiness::{QueryScope, ServerHealth};
 use crate::lsp::verdict::Verdict;
 
@@ -39,8 +39,8 @@ const START_LIMIT: Duration = Duration::from_secs(8);
 /// Runs started for other reasons are over once none has begun for this long.
 const QUIET_PERIOD: Duration = Duration::from_millis(500);
 
-/// Time for the log to catch up with the messages of the server.
-const LOG_LIMIT: Duration = Duration::from_millis(500);
+/// Time for the log to catch up with the messages of the server. It normally is ahead of them.
+const LOG_LIMIT: Duration = Duration::from_secs(5);
 
 /// Begin of the server status when Cargo could not even start checking.
 const START_FAILURE: &str = "cargo check failed";
@@ -104,27 +104,52 @@ impl CompilerRuns {
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
     }
+
+    /// Returns the number of each workspace, as the log spells it.
+    fn workspaces(&self) -> impl Iterator<Item = &str> {
+        self.by_token
+            .keys()
+            .filter_map(|token| token.strip_prefix(RUN_TOKEN_PREFIX))
+    }
 }
 
-/// What the log says about the latest compiler run.
+/// What the log says about compiler runs. It arrives independently of the messages of the server,
+/// so it may lack the latest run, or its end. The server also logs the ids of barrier requests,
+/// which tells how far the log got. Counting runs would tell only as long as the server announces
+/// exactly the runs that it logs. One difference would shift all later results by a run.
 #[derive(Debug, Default)]
 pub(crate) struct CompilerLog {
-    /// The server writes a log that this understands.
-    seen: bool,
-    running: bool,
-    messages: Vec<String>,
+    /// Id of the latest barrier request in the log.
+    barrier: u64,
+    /// By number of the workspace. They are checked at the same time.
+    by_workspace: HashMap<String, LoggedMessages>,
+}
+
+#[derive(Debug, Default)]
+struct LoggedMessages {
+    /// Messages since the end of the latest finished run.
+    unfinished: Vec<String>,
+    /// Messages of the latest finished run.
+    finished: Vec<String>,
+    /// Id of the latest barrier request before the end of that run.
+    finished_after: u64,
+}
+
+/// What the log tells about the run between two barrier requests.
+#[derive(Debug, PartialEq, Eq)]
+enum LoggedRun {
+    /// The log has not reached the second one.
+    Lagging,
+    /// The run of a workspace was cancelled, which the server announces like a proper end.
+    Unfinished,
+    Finished(Vec<String>),
 }
 
 impl CompilerLog {
     pub(crate) fn on_line(&mut self, line: &str) {
-        if line.contains("did restart flycheck") {
-            self.seen = true;
-            self.running = true;
-            self.messages.clear();
-        } else if line.contains("flycheck finished") {
-            self.running = false;
-        } else if let Some((_, rest)) = line.split_once("diagnostic received flycheck_id=") {
-            let message = rest.split_once(' ').map_or("", |(_, message)| message);
+        // Comes first, because the text of a message may contain anything.
+        if let Some((_, rest)) = line.split_once("diagnostic received flycheck_id=") {
+            let (workspace, message) = rest.split_once(' ').unwrap_or((rest, ""));
             // The rest of a message with several lines is on lines of its own.
             let message = message
                 .rsplit_once(" package_id=")
@@ -134,23 +159,89 @@ impl CompilerLog {
                 || message.ends_with("warning emitted")
                 || message.ends_with("warnings emitted");
             if !message.is_empty() && !sums_up {
-                self.messages.push(message.to_string());
+                let logged = self.by_workspace.entry(workspace.to_string()).or_default();
+                logged.unfinished.push(message.to_string());
             }
+        } else if let Some((_, rest)) = line.split_once("flycheck finished flycheck_id=") {
+            // Lines about cancelled runs do not name the workspace. Their messages count for the
+            // next run, which can only make its result partial.
+            let workspace = rest.split_whitespace().next().unwrap_or_default();
+            let logged = self.by_workspace.entry(workspace.to_string()).or_default();
+            logged.finished = std::mem::take(&mut logged.unfinished);
+            logged.finished_after = self.barrier;
+        } else if let Some(id) = barrier_id(line) {
+            self.barrier = id;
         }
     }
+
+    /// Returns what the compiler said about each workspace in `runs` after the barrier request
+    /// `opening` and before `closing`.
+    fn run_between(&self, opening: u64, closing: u64, runs: &CompilerRuns) -> LoggedRun {
+        if self.barrier < closing {
+            return LoggedRun::Lagging;
+        }
+        let mut messages = Vec::new();
+        for workspace in runs.workspaces() {
+            match self.by_workspace.get(workspace) {
+                Some(logged) if logged.finished_after >= opening => {
+                    messages.extend(logged.finished.iter().cloned());
+                }
+                _ => return LoggedRun::Unfinished,
+            }
+        }
+        LoggedRun::Finished(messages)
+    }
+}
+
+/// Returns the id in a line such as
+/// `ERROR unknown request: Request { id: RequestId(I32(27)), method: "$/fastlsp/barrier", … }`.
+fn barrier_id(line: &str) -> Option<u64> {
+    let (before, _) = line.split_once(BARRIER_REQUEST)?;
+    let (_, id) = before.rsplit_once("id: ")?;
+    let (id, _) = id.split_once(',')?;
+    // The name of the integer type contains digits as well.
+    let mut numbers = id.rsplit(|c: char| !c.is_ascii_digit());
+    numbers.find(|digits| !digits.is_empty())?.parse().ok()
 }
 
 /// What is known about the runs of a session. Locked while waiting for one, so that concurrent
 /// requests share it instead of cancelling each other's.
 #[derive(Debug, Default)]
 pub(crate) struct CompilerState {
-    /// When the latest run that ended properly was requested.
-    covered: Option<(Instant, Verdict)>,
+    /// The latest run that ended properly, unless another one was requested since.
+    covered: Option<CoveredRun>,
     /// Value of the loading counter for which no other run can be pending.
     settled_generation: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct CoveredRun {
+    requested_at: Instant,
+    /// Value of the loading counter. Loading the project again drops the results.
+    generation: u64,
+    verdict: Verdict,
+}
+
 pub(crate) type SharedCompilerState = AsyncMutex<CompilerState>;
+
+/// The verdict of a compiler run, and its results for as long as this exists: the next run waits
+/// for it and only then replaces them.
+pub(crate) struct CompilerResults<'a> {
+    pub(crate) verdict: Verdict,
+    /// Value of the loading counter, if there are results.
+    pub(crate) generation: Option<u64>,
+    _state: Option<AsyncMutexGuard<'a, CompilerState>>,
+}
+
+impl CompilerResults<'_> {
+    fn none(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            generation: None,
+            _state: None,
+        }
+    }
+}
 
 enum RunEnd {
     Ended,
@@ -168,21 +259,41 @@ impl LspClient {
         &self,
         needed_since: Instant,
         deadline: Instant,
-    ) -> Result<Verdict> {
-        let still_running = || Verdict::partial("the compiler is still running, retry in a moment");
-        let left = || deadline.saturating_duration_since(Instant::now());
-
-        let Ok(mut state) = timeout(left(), self.compiler_state().lock()).await else {
-            return Ok(still_running());
+    ) -> Result<CompilerResults<'_>> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(mut state) = timeout(left, self.compiler_state().lock()).await else {
+            return Ok(CompilerResults::none(still_running()));
         };
-        if let Some((_, verdict)) = state.covered.as_ref().filter(|(at, _)| *at >= needed_since) {
-            return Ok(verdict.clone());
+        let verdict = self
+            .run_compiler_locked(&mut state, needed_since, deadline)
+            .await?;
+        Ok(CompilerResults {
+            verdict,
+            generation: state.covered.as_ref().map(|run| run.generation),
+            _state: Some(state),
+        })
+    }
+
+    async fn run_compiler_locked(
+        &self,
+        state: &mut CompilerState,
+        needed_since: Instant,
+        deadline: Instant,
+    ) -> Result<Verdict> {
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let loaded = self.progress().generation();
+        if let Some(run) = &state.covered {
+            if run.requested_at >= needed_since && run.generation == loaded {
+                return Ok(run.verdict.clone());
+            }
         }
+        // From here on, the results of that run may be replaced at any time.
+        state.covered = None;
         let still_loading = || Verdict::partial("rust-analyzer is still loading the project");
         // Loading may start only once the server has handled the latest changes.
-        if !self.wait_for_barrier(left()).await? {
+        let Some(mut opening) = self.wait_for_numbered_barrier(left()).await? else {
             return Ok(still_loading());
-        }
+        };
         let mut reloaded = false;
         loop {
             if !self.wait_until_loaded(QueryScope::File, deadline).await? {
@@ -222,9 +333,10 @@ impl LspClient {
                 RunEnd::StillRunning => return Ok(still_running()),
             }
             // The server sends the results of the run, and why it failed, after its end.
-            if !self.wait_for_barrier(left()).await? {
+            let Some(closing) = self.wait_for_numbered_barrier(left()).await? else {
                 return Ok(still_running());
-            }
+            };
+            let opening = std::mem::replace(&mut opening, closing);
             if !settled {
                 // This may have been the end of an earlier run, cancelled by the request.
                 if !self.wait_until_quiet(deadline).await? {
@@ -242,14 +354,13 @@ impl LspClient {
 
             let verdict = match self.health_verdict() {
                 Some(verdict) => verdict,
-                None => match self.unlocated_message().await? {
-                    Some(message) => Verdict::partial(format!(
-                        "the compiler reports a problem without a location in the project: {message}"
-                    )),
-                    None => Verdict::complete(),
-                },
+                None => self.log_verdict(opening, closing, deadline).await?,
             };
-            state.covered = Some((requested_at, verdict.clone()));
+            state.covered = Some(CoveredRun {
+                requested_at,
+                generation,
+                verdict: verdict.clone(),
+            });
             return Ok(verdict);
         }
     }
@@ -335,29 +446,49 @@ impl LspClient {
         )
     }
 
-    /// Returns a message of the latest run that did not become a diagnostic.
-    async fn unlocated_message(&self) -> Result<Option<String>> {
-        let deadline = Instant::now() + LOG_LIMIT;
+    /// Returns whether everything the compiler said between two barrier requests became a
+    /// diagnostic.
+    async fn log_verdict(&self, opening: u64, closing: u64, deadline: Instant) -> Result<Verdict> {
+        let deadline = deadline.min(Instant::now() + LOG_LIMIT);
         let mut activity = self.subscribe_activity();
         let messages = loop {
             activity.borrow_and_update();
-            let Some((seen, running, messages)) =
-                self.with_compiler_log(|log| (log.seen, log.running, log.messages.clone()))
-            else {
-                return Ok(None);
-            };
+            self.ensure_running()?;
+            let progress = self.progress();
+            let runs = progress.compiler_runs();
+            match self.with_compiler_log(|log| log.run_between(opening, closing, runs)) {
+                Some(LoggedRun::Finished(messages)) => break messages,
+                Some(LoggedRun::Unfinished) => {
+                    return Ok(Verdict::partial(
+                        "the compiler was interrupted, retry in a moment",
+                    ))
+                }
+                Some(LoggedRun::Lagging) | None => {}
+            }
             let left = deadline.saturating_duration_since(Instant::now());
-            if !running || left.is_zero() {
-                // Other versions may log differently. Then there is nothing to compare.
-                break if seen { messages } else { Vec::new() };
+            if left.is_zero() {
+                return Ok(Verdict::partial(
+                    "the log of rust-analyzer does not tell whether the compiler reported errors \
+                     without a location",
+                ));
             }
             let _ = timeout(left, activity.changed()).await;
         };
         let store = self.lock_diagnostics()?;
-        Ok(messages
+        let unlocated = messages
             .into_iter()
-            .find(|message| !store.has_pushed_message(message)))
+            .find(|message| !store.has_pushed_message(message));
+        Ok(match unlocated {
+            Some(message) => Verdict::partial(format!(
+                "the compiler reports a problem without a location in the project: {message}"
+            )),
+            None => Verdict::complete(),
+        })
     }
+}
+
+fn still_running() -> Verdict {
+    Verdict::partial("the compiler is still running, retry in a moment")
 }
 
 #[cfg(test)]
@@ -388,6 +519,108 @@ mod tests {
         assert!(runs.have_begun_since(&first));
     }
 
+    fn runs(events: &[(&str, &str)]) -> CompilerRuns {
+        let mut runs = CompilerRuns::default();
+        for (workspace, kind) in events {
+            runs.on_progress(&format!("{RUN_TOKEN_PREFIX}{workspace}"), kind);
+        }
+        runs
+    }
+
+    fn logged(lines: &[&str]) -> CompilerLog {
+        let mut log = CompilerLog::default();
+        for line in lines {
+            log.on_line(line);
+        }
+        log
+    }
+
+    const RESTART: &str = "DEBUG did restart flycheck origin=Cargo command=\"cargo\"";
+    const CANCEL: &str = "DEBUG did cancel flycheck command=CommandHandle { program: \"cargo\" }";
+    const ERROR: &str = "TRACE diagnostic received flycheck_id=0 `main` function not found";
+    const FINISHED: &str = "DEBUG flycheck finished flycheck_id=0";
+
+    fn barrier(id: u64) -> String {
+        format!(
+            "2026-12-26T09:31:29 ERROR unknown request: Request {{ id: RequestId(I32({id})), \
+             method: \"{BARRIER_REQUEST}\", params: Null }}"
+        )
+    }
+
+    fn not_found() -> LoggedRun {
+        LoggedRun::Finished(vec!["`main` function not found".to_string()])
+    }
+
+    #[test]
+    fn barrier_requests_are_found_in_the_log() {
+        assert_eq!(barrier_id(&barrier(27)), Some(27));
+        assert_eq!(barrier_id(&barrier(32)), Some(32));
+        let plain = format!("unknown request: id: 5, method: {BARRIER_REQUEST}");
+        assert_eq!(barrier_id(&plain), Some(5));
+        assert_eq!(barrier_id(RESTART), None);
+        assert_eq!(barrier_id(BARRIER_REQUEST), None);
+    }
+
+    #[test]
+    fn log_that_lags_behind_the_server_is_not_a_result() {
+        let run = runs(&[("0", "begin"), ("0", "end")]);
+        let mut log = logged(&[&barrier(1), RESTART, FINISHED, &barrier(2)]);
+        assert_eq!(log.run_between(1, 2, &run), LoggedRun::Finished(Vec::new()));
+        // The log still ends with the previous run, which had nothing to say.
+        for line in [RESTART, ERROR, FINISHED] {
+            assert_eq!(log.run_between(2, 3, &run), LoggedRun::Lagging);
+            log.on_line(line);
+        }
+        assert_eq!(log.run_between(2, 3, &run), LoggedRun::Lagging);
+        log.on_line(&barrier(3));
+        assert_eq!(log.run_between(2, 3, &run), not_found());
+    }
+
+    #[test]
+    fn runs_that_were_never_announced_do_not_make_an_old_log_sufficient() {
+        let run = runs(&[("0", "begin"), ("0", "end")]);
+        // The first run was only logged.
+        let mut log = logged(&[&barrier(1), RESTART, CANCEL, RESTART, FINISHED, &barrier(2)]);
+        log.on_line(RESTART);
+        assert_eq!(log.run_between(2, 3, &run), LoggedRun::Lagging);
+        for line in [ERROR, FINISHED, &barrier(3)] {
+            log.on_line(line);
+        }
+        assert_eq!(log.run_between(2, 3, &run), not_found());
+    }
+
+    #[test]
+    fn cancelled_run_is_not_a_result() {
+        let run = runs(&[("0", "begin"), ("0", "end")]);
+        let mut log = logged(&[RESTART, FINISHED, &barrier(1), RESTART, CANCEL, &barrier(2)]);
+        assert_eq!(log.run_between(1, 2, &run), LoggedRun::Unfinished);
+        for line in [RESTART, FINISHED, &barrier(3)] {
+            log.on_line(line);
+        }
+        assert_eq!(log.run_between(2, 3, &run), LoggedRun::Finished(Vec::new()));
+    }
+
+    #[test]
+    fn workspaces_do_not_clear_the_messages_of_each_other() {
+        let other_finished = "DEBUG flycheck finished flycheck_id=1";
+        let both = runs(&[("0", "begin"), ("1", "begin"), ("0", "end"), ("1", "end")]);
+        let mut log = logged(&[&barrier(1), RESTART, ERROR, RESTART, FINISHED, &barrier(2)]);
+        assert_eq!(log.run_between(1, 2, &both), LoggedRun::Unfinished);
+        log.on_line(other_finished);
+        log.on_line(&barrier(3));
+        assert_eq!(log.run_between(1, 3, &both), not_found());
+
+        // A workspace that no longer exists has no say.
+        let later = runs(&[("1", "begin"), ("1", "end")]);
+        for line in [RESTART, other_finished, &barrier(4)] {
+            log.on_line(line);
+        }
+        assert_eq!(
+            log.run_between(3, 4, &later),
+            LoggedRun::Finished(Vec::new())
+        );
+    }
+
     #[test]
     fn log_keeps_the_messages_of_the_latest_run() {
         let mut log = CompilerLog::default();
@@ -400,8 +633,8 @@ mod tests {
                 "2026 TRACE diagnostic received flycheck_id=0 {message} package_id=\"x#0.1.0\""
             ));
         }
-        assert!(log.seen && log.running);
-        assert_eq!(log.messages.len(), 2);
+        log.on_line("DEBUG flycheck finished flycheck_id=0");
+        assert_eq!(log.by_workspace["0"].finished.len(), 2);
 
         log.on_line("DEBUG did restart flycheck origin=Cargo command=\"cargo\"");
         for message in [
@@ -412,11 +645,13 @@ mod tests {
             "first line of several",
         ] {
             log.on_line(&format!(
-                "TRACE diagnostic received flycheck_id=12 {message}"
+                "TRACE diagnostic received flycheck_id=0 {message}"
             ));
         }
-        log.on_line("DEBUG flycheck finished flycheck_id=12");
-        assert!(!log.running);
-        assert_eq!(log.messages, ["mismatched types", "first line of several"]);
+        log.on_line("DEBUG flycheck finished flycheck_id=0");
+        assert_eq!(
+            log.by_workspace["0"].finished,
+            ["mismatched types", "first line of several"]
+        );
     }
 }

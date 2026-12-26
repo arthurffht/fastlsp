@@ -173,7 +173,7 @@ impl DiagnosticsSummary {
 #[derive(Debug, Clone, Copy)]
 pub enum QueryTarget<'a> {
     File(&'a str),
-    /// All files below a directory that belong to the workspace.
+    /// All files below a directory, which may contain more than the project of the server.
     Directory(&'a Path),
     /// All files of the workspace, leaving out others such as standard library sources.
     Workspace,
@@ -184,8 +184,7 @@ impl QueryTarget<'_> {
         match self {
             Self::File(target) => target == uri,
             Self::Directory(dir) => {
-                !entry.external
-                    && uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, dir))
+                uri_to_path(uri).is_ok_and(|path| is_path_within_root(&path, dir))
             }
             Self::Workspace => !entry.external,
         }

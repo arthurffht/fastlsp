@@ -90,7 +90,7 @@ fastlsp looks for a server in this order:
 
 A server in the project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `fastlsp doctor` shows what it finds for the current directory and where.
 
-Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits.
+Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
 
 ### Global configuration
 
@@ -176,6 +176,7 @@ Other reasons for `partial`:
 - The configuration is broken, for example `tsconfig.json` extends a file that does not exist. The language servers fall back to defaults that hide errors.
 - A Rust file has no errors, but other files of the workspace do. The compiler may have stopped before it got to the file.
 - The file is not part of any crate.
+- The log of `rust-analyzer` does not tell whether the compiler reported errors without a location.
 - The language server only reports in parts, like TypeScript servers without `tsserver` requests.
 
 ### Loading a project

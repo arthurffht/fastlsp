@@ -12,7 +12,7 @@ use std::process::{ExitCode, Output, Stdio};
 use fastlsp::lsp::verdict::CheckStatus;
 use fastlsp::tools::check::format_check_text;
 use serde_json::{json, Value};
-use support::{messages, Cli, Daemon, Workspace};
+use support::{messages, wait_until, Cli, Daemon, Workspace};
 
 const TESTS: &[(&str, fn())] = &[
     (
@@ -32,8 +32,24 @@ const TESTS: &[(&str, fn())] = &[
         broken_callers_make_the_result_partial,
     ),
     (
+        "edits_during_a_compiler_run_are_never_called_clean",
+        edits_during_a_compiler_run_are_never_called_clean,
+    ),
+    (
+        "late_compiler_log_is_waited_for",
+        late_compiler_log_is_waited_for,
+    ),
+    (
+        "missing_compiler_log_is_partial",
+        missing_compiler_log_is_partial,
+    ),
+    (
         "directory_check_covers_every_file",
         directory_check_covers_every_file,
+    ),
+    (
+        "edited_tsconfig_restarts_the_server",
+        edited_tsconfig_restarts_the_server,
     ),
     (
         "hook_states_its_status_on_every_outcome",
@@ -158,6 +174,75 @@ fn broken_callers_make_the_result_partial() {
     assert!(text.contains("[status: partial"), "{text}");
 }
 
+/// The first check starts the compiler, which reads the files before the edit. Another check then
+/// syncs the edit, so that the first one finds nothing left to send.
+fn edits_during_a_compiler_run_are_never_called_clean() {
+    const RUN: &str = "rust-analyzer/runFlycheck";
+    let (workspace, bin) = Workspace::rust("compiles");
+    workspace.write("lib.rs", "// fine\n");
+    workspace.write("caller.rs", "// fine\n");
+    let root = workspace.root().to_path_buf();
+    let file = root.join("lib.rs");
+    let daemon = Daemon::new();
+    let start = |params: Value| daemon.start_from(Some(&bin), "lsp/check", params);
+    let finish = |task: tokio::task::JoinHandle<fastlsp::ipc::IpcResponse>| -> fastlsp::lsp::diagnostics::DiagnosticsSummary {
+        let response =
+            daemon.runtime.block_on(task).expect("request task");
+        serde_json::from_value(response.result.expect("result")).expect("summary")
+    };
+    let of_file = json!({ "file": file });
+    let of_directory = json!({ "file": file, "workspace_wide": true, "directory": root });
+    finish(start(of_file.clone()));
+
+    for (params, edited) in [(&of_file, "lib.rs"), (&of_directory, "caller.rs")] {
+        for _ in 0..3 {
+            workspace.write(edited, "// fine\n");
+            let runs = workspace.count(RUN);
+            let first = start(params.clone());
+            wait_until("compiler run", || workspace.count(RUN) > runs);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            workspace.write(edited, "// broken\n");
+            let second = start(params.clone());
+            for summary in [finish(first), finish(second)] {
+                let error = format!("{edited} is broken");
+                assert_eq!(summary.status, CheckStatus::Complete, "{summary:?}");
+                assert!(messages(&summary).contains(&error.as_str()), "{summary:?}");
+            }
+        }
+    }
+}
+
+fn late_compiler_log_is_waited_for() {
+    let (workspace, bin) = Workspace::rust("compiles");
+    workspace.write("lib.rs", "// fine\n");
+    workspace.signal("late-log");
+    let run = rust_cli(&workspace, &bin, 20);
+    for _ in 0..2 {
+        // Puts the log ahead of what the server announced.
+        workspace.signal("silent-run");
+        workspace.write("tool.rs", "// fine\n");
+        let check = run(&["check", "lib.rs"]);
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+        workspace.write("tool.rs", "// unlocated\n");
+        let check = run(&["check", "lib.rs"]);
+        assert_eq!(check.status.code(), Some(3), "{check:?}");
+        let text = stdout(&check);
+        assert!(text.contains("tool.rs is unlocated"), "{text}");
+    }
+}
+
+fn missing_compiler_log_is_partial() {
+    let (workspace, bin) = Workspace::rust("compiles");
+    workspace.write("lib.rs", "// fine\n");
+    workspace.signal("no-log");
+    let run = rust_cli(&workspace, &bin, 20);
+    let check = run(&["check", "lib.rs"]);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    let text = stdout(&check);
+    assert!(!text.contains("No diagnostics."), "{text}");
+    assert!(text.contains("the log of rust-analyzer"), "{text}");
+}
+
 fn directory_check_covers_every_file() {
     let workspace = Workspace::new("analyzes-text");
     workspace.write("a.ts", "export const a = 1;\n");
@@ -188,6 +273,28 @@ fn directory_check_covers_every_file() {
         text.contains("[status: partial | scope: 2 of 3 files in "),
         "{text}"
     );
+}
+
+fn edited_tsconfig_restarts_the_server() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("tsconfig.json", "{}");
+    workspace.write("a.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let check = || {
+        let check = cli.run(&["check", "a.ts"]);
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+    };
+    check();
+    workspace.write("package.json", "{}");
+    check();
+    assert_eq!(workspace.count("initialize"), 1);
+
+    workspace.write("base.json", "{}");
+    workspace.write("tsconfig.json", "{ \"extends\": \"./base.json\" }");
+    check();
+    assert_eq!(workspace.count("initialize"), 2);
+    check();
+    assert_eq!(workspace.count("initialize"), 2);
 }
 
 fn hook_states_its_status_on_every_outcome() {

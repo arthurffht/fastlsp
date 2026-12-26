@@ -102,6 +102,22 @@ impl Language {
     }
 }
 
+/// Returns true for source files that are not generated, even if they are in a directory named
+/// `dist` or `build`. Bundlers and compilers write scripts and declarations there, but no other
+/// sources.
+pub fn is_source_in_output(path: &Path) -> bool {
+    match Language::from_path(path) {
+        Ok(Language::JavaScript) | Err(_) => false,
+        Ok(Language::TypeScript) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            ![".d.ts", ".d.mts", ".d.cts"]
+                .iter()
+                .any(|end| name.ends_with(end))
+        }
+        Ok(Language::Rust | Language::Go | Language::Python) => true,
+    }
+}
+
 /// Information about the enclosing Git repository or linked worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GitWorktreeInfo {

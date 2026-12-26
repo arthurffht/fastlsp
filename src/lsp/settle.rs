@@ -7,6 +7,7 @@ use tokio::time::timeout;
 use crate::daemon::root::Language;
 use crate::error::{FastLspError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::compiler::CompilerResults;
 use crate::lsp::readiness::{QueryScope, ReadinessSignal};
 use crate::lsp::verdict::{CheckStatus, Verdict};
 
@@ -80,10 +81,29 @@ pub struct DiagnosticsTarget<'a> {
     /// Diagnostics store revision read just before `version` was sent.
     pub push_baseline: u64,
     pub sent_at: Instant,
-    /// When the caller asked. The result has to reflect the files at that time or later.
-    pub requested_at: Instant,
+    /// When all known changes had been sent. A compiler run has to begin later to cover them.
+    pub synced_at: Instant,
     /// Also wait for background work to finish, since it may cover any file.
     pub workspace_wide: bool,
+}
+
+/// The end of the wait for diagnostics. Read them before dropping this: until then, no other
+/// request makes the compiler run again, which would withdraw them.
+pub struct Settled<'a> {
+    pub verdict: Verdict,
+    compiler: Option<CompilerResults<'a>>,
+}
+
+impl Settled<'_> {
+    /// Returns false if the server has loaded the project again and dropped the results of the
+    /// compiler, or is about to.
+    pub fn is_current(&self, client: &LspClient) -> bool {
+        self.compiler.as_ref().is_none_or(|results| {
+            let progress = client.progress();
+            results.generation == Some(progress.generation())
+                && !progress.is_loading(QueryScope::File)
+        })
+    }
 }
 
 /// Result of the latest request for diagnostics.
@@ -245,19 +265,21 @@ impl LspClient {
         &self,
         target: &DiagnosticsTarget<'_>,
         wait: &DiagnosticsWait,
-    ) -> Result<Verdict> {
+    ) -> Result<Settled<'_>> {
         if self.language() == Language::Rust {
             return self.settle_compiled(target, wait).await;
         }
-        let verdict = self.settle_analyzed(target, wait).await?;
-        if !verdict.is_complete() {
-            return Ok(verdict);
+        let mut verdict = self.settle_analyzed(target, wait).await?;
+        if verdict.is_complete() {
+            if let Some(problem) = self.config_problem(target.uri).await? {
+                verdict = Verdict::partial(format!(
+                    "the project configuration is not applied as written: {problem}"
+                ));
+            }
         }
-        Ok(match self.config_problem(target.uri).await? {
-            Some(problem) => Verdict::partial(format!(
-                "the project configuration is not applied as written: {problem}"
-            )),
-            None => verdict,
+        Ok(Settled {
+            verdict,
+            compiler: None,
         })
     }
 
@@ -266,18 +288,27 @@ impl LspClient {
         &self,
         target: &DiagnosticsTarget<'_>,
         wait: &DiagnosticsWait,
-    ) -> Result<Verdict> {
+    ) -> Result<Settled<'_>> {
         if !self.capabilities().runs_compiler {
-            let verdict = self.settle_analyzed(target, wait).await?;
-            return Ok(if verdict.is_complete() {
-                Verdict::partial("this language server does not tell whether the compiler has run")
-            } else {
-                verdict
+            let mut verdict = self.settle_analyzed(target, wait).await?;
+            if verdict.is_complete() {
+                verdict = Verdict::partial(
+                    "this language server does not tell whether the compiler has run",
+                );
+            }
+            return Ok(Settled {
+                verdict,
+                compiler: None,
             });
         }
 
         let deadline = Instant::now() + wait.cold_start;
-        let verdict = self.run_compiler(target.requested_at, deadline).await?;
+        let results = self.run_compiler(target.synced_at, deadline).await?;
+        let verdict = results.verdict.clone();
+        let settled = |verdict| Settled {
+            verdict,
+            compiler: Some(results),
+        };
         // The own analysis of the server adds what the compiler leaves to it, such as code that
         // is not part of any crate.
         let mut refreshes;
@@ -293,13 +324,13 @@ impl LspClient {
 
         let store = self.lock_diagnostics()?;
         if !target.workspace_wide && store.has_pulled_code(target.uri, UNLINKED_FILE) {
-            return Ok(Verdict::partial(
+            return Ok(settled(Verdict::partial(
                 "the file is not part of any crate, so the compiler does not see it",
-            ));
+            )));
         }
         let reported_before = store.has_push_items(target.uri)
             && !store.has_fresh_push(target.uri, target.push_baseline, target.version);
-        Ok(match verdict.reason {
+        Ok(settled(match verdict.reason {
             Some(reason) if verdict.status == CheckStatus::Partial && reported_before => {
                 Verdict::stale(reason)
             }
@@ -307,7 +338,7 @@ impl LspClient {
                 status: verdict.status,
                 reason,
             },
-        })
+        }))
     }
 
     /// Returns why the server analyzes the project under other rules than its command line

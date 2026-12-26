@@ -21,6 +21,8 @@ pub(super) struct SyncedDocument {
     /// Content read while syncing, or `None` when the document was already up to date.
     text: Option<String>,
     pub(super) snapshot: FileSnapshot,
+    /// Value of the edit counter after syncing.
+    pub(super) edits: u64,
 }
 
 impl SyncedDocument {
@@ -63,11 +65,7 @@ impl DaemonState {
         let client = &session.client;
 
         let mut documents = session.documents.lock().await;
-        let events = session.take_watched_events();
-        client.did_change_watched_files(&events).await?;
-        if !events.is_empty() {
-            documents.note_change();
-        }
+        session.send_watched_events(&mut documents).await?;
         session.close_deleted(&mut documents).await?;
         session
             .update_other_documents(&mut documents, &canonical_file)
@@ -90,8 +88,15 @@ impl DaemonState {
                 client.did_open(uri, language_id, *version, text).await?;
                 uri.clone()
             }
-            SyncAction::Change { uri, version, text } => {
-                client.did_change(uri, *version, text).await?;
+            SyncAction::Change {
+                uri,
+                version,
+                replaced_end,
+                text,
+            } => {
+                client
+                    .did_change(uri, *version, *replaced_end, text)
+                    .await?;
                 uri.clone()
             }
             SyncAction::Unchanged { uri, .. } => uri.clone(),
@@ -103,6 +108,7 @@ impl DaemonState {
             // Opening a document needs none: those servers run it once on startup anyway.
             client.did_save(uri, text).await?;
         }
+        let edits = documents.edits();
         drop(documents);
 
         Ok(SyncedDocument {
@@ -111,6 +117,7 @@ impl DaemonState {
             uri,
             text: pending.into_text(),
             snapshot,
+            edits,
         })
     }
 

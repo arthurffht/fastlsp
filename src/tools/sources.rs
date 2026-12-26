@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::daemon::root::{
-    canonicalize_best_effort, cargo_workspace_root, resolve_workspace, Language,
+    canonicalize_best_effort, cargo_workspace_root, is_source_in_output, resolve_workspace,
+    Language,
 };
 use crate::daemon::sync::read_source_text;
 use crate::error::FastLspError;
@@ -115,18 +116,10 @@ fn dir_kind(path: &Path) -> DirKind {
 }
 
 fn is_source_file(path: &Path, in_output: bool) -> bool {
-    match Language::from_path(path) {
-        // Bundlers and compilers write scripts and declarations, but no other sources.
-        Ok(Language::JavaScript) => !in_output,
-        Ok(Language::TypeScript) => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let is_declaration = [".d.ts", ".d.mts", ".d.cts"]
-                .iter()
-                .any(|end| name.ends_with(end));
-            !(in_output && is_declaration)
-        }
-        Ok(_) => true,
-        Err(_) => false,
+    if in_output {
+        is_source_in_output(path)
+    } else {
+        Language::from_path(path).is_ok()
     }
 }
 

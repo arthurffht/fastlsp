@@ -5,11 +5,13 @@
 //
 //   cargo build --release --locked
 //   node scripts/truth-harness.mjs [--bin <fastlsp>] [--only rust,typescript,python] [--runs 300]
-//        [--workers 3] [--path <dir with servers and compilers>]... [--json <file>]
+//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name
+//        of regressions>] [--path <dir with servers and compilers>]... [--json <file>]
 //
 // Every run restores the working code and asks about that, then writes an error and asks at once.
 // The channels take turns: `check`, `hook` and the MCP tool. Each worker has its own daemon, so
-// yours is neither used nor stopped.
+// yours is neither used nor stopped. The regressions then repeat what once led to a false clean:
+// edits during a check, edits that keep the size and time of a file, and special projects.
 //
 // Exit code 0: no false clean and every answer states its status. 1: the opposite. 2: tools are
 // missing for all selected ecosystems, nothing was compared.
@@ -27,13 +29,17 @@ const { values: opt } = parseArgs({
     only: { type: "string", default: "rust,typescript,python" },
     runs: { type: "string", default: "300" },
     workers: { type: "string", default: "3" },
+    suite: { type: "string", default: "cases,regressions" },
+    match: { type: "string", default: "" },
+    rounds: { type: "string", default: "20" },
     path: { type: "string", multiple: true, default: [] },
     json: { type: "string" },
   },
 });
 const RUNS = Number(opt.runs);
 const WORKERS = Number(opt.workers);
-for (const [name, value] of Object.entries({ RUNS, WORKERS })) {
+const ROUNDS = Number(opt.rounds);
+for (const [name, value] of Object.entries({ RUNS, WORKERS, ROUNDS })) {
   if (!Number.isInteger(value) || value < 1) throw new Error(`--${name.toLowerCase()} must be a positive integer`);
 }
 const BINARY = path.resolve(opt.bin);
@@ -59,6 +65,8 @@ function findTsc() {
   }
   return null;
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function exec(program, args, { cwd, env }) {
   return new Promise((resolve, reject) => {
@@ -229,7 +237,8 @@ class Worker {
     fs.mkdirSync(home);
     // The IPC endpoint is derived from the user name on Windows and from the runtime directory on
     // Unix. Cargo and rustup keep using the real home.
-    const user = `fastlsp-${path.basename(temp)}-${index}`;
+    // Two harnesses at the same time must not answer for each other, so the name is unique.
+    const user = `${path.basename(path.dirname(temp))}-${path.basename(temp)}-${index}`;
     const realHome = os.homedir();
     this.toolEnv = { ...process.env, CARGO_HOME: process.env.CARGO_HOME ?? path.join(realHome, ".cargo"), RUSTUP_HOME: process.env.RUSTUP_HOME ?? path.join(realHome, ".rustup") };
     for (const name of Object.keys(this.toolEnv)) if (name.toUpperCase() === "PATH") delete this.toolEnv[name];
@@ -239,15 +248,21 @@ class Worker {
     delete this.env.XDG_CACHE_HOME;
   }
 
-  /** Writes the working code with `files` on top, touching only what differs. */
-  write(files) {
+  /**
+   * Writes the working code with `files` on top, touching only what differs. With `time`, this is
+   * when all of them seem to have been written.
+   */
+  write(files, time) {
     const wanted = { ...this.ecosystem.base, ...files };
     for (const name of this.written ?? []) if (!(name in wanted)) fs.rmSync(path.join(this.dir, name));
     this.written = Object.keys(wanted);
     for (const [name, text] of Object.entries(wanted)) {
       const file = path.join(this.dir, name);
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) fs.writeFileSync(file, text);
+      if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) {
+        fs.writeFileSync(file, text);
+        if (time) fs.utimesSync(file, time, time);
+      }
     }
   }
 
@@ -400,14 +415,210 @@ function summarize(name, records) {
   return result;
 }
 
+// --- Regressions -----------------------------------------------------------------------------------
+//
+// Each one reproduces a way in which an answer was once clean although the code was broken, with a
+// project of its own. Every round asks about the working code, breaks it and asks again.
+//
+// `warm` is asked about in every round while the code works, so that those files are open in the
+// server. `frozen` gives all files the same time of modification, whatever is written to them, like
+// tools that restore it or a file system that only knows full seconds. Together with an edit that
+// keeps the size, nothing but the content tells that a file has changed.
+//
+// `concurrent` edits the code `editAfter` milliseconds into a check, and a bit later every round.
+// With `followed`, two more checks begin right before and after the edit.
+//
+// `slowLog` delays the log of the server by that many milliseconds.
+
+const FROZEN_TIME = new Date("2026-01-01T00:00:00Z");
+
+/** Answers are about the code at the time of the answer, give or take the end of the process. */
+const ANSWER_DELAY_MS = 250;
+
+/** Keep the compiler busy for about a second after it has read all files. `seed` defeats caches. */
+const slowRust = (seed) => `pub const SLOW: u64 = {\n    let mut x = ${seed}u64;\n    let mut i = 0;\n    while i < 100_000 {\n        x = x.wrapping_mul(31).wrapping_add(i);\n        i += 1;\n    }\n    x\n};\n`;
+
+const slowTypeScript = (seed) => `type Orders<T extends string, U extends string = T> = [T] extends [never] ? "" : U extends U ? \`\${U}\${Orders<Exclude<T, U>>}\` : never;\nexport type Slow = Orders<"a" | "b" | "c" | "d" | "e" | "f" | "g" | "${seed}">;\n`;
+
+const RUST_CRATE = (name) => `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n`;
+const RUST_MEMBERS = {
+  "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["a", "b"]\n',
+  "a/Cargo.toml": RUST_CRATE("a"),
+  "a/src/lib.rs": "pub fn a() -> i64 {\n    1\n}\n",
+  "b/Cargo.toml": RUST_CRATE("b"),
+  "b/src/lib.rs": "pub fn b() -> i64 {\n    2\n}\n",
+  "b/tests/uses.rs": "#[test]\nfn uses() {\n    assert_eq!(b::b(), 2);\n}\n",
+};
+const TS_RATE = { fine: "export const rate: number = 12345;\n", broken: 'export const rate: string = "123";\n' };
+const TS_RATE_USER = (from) => `import { rate } from "${from}";\n\nexport const price: number = rate;\n`;
+const PY_RATE = { fine: "def rate(net: int) -> int:\n    return 100\n", broken: 'def rate(net: int) -> str:\n    return "a"\n' };
+const PY_RATE_USER = "from rates import rate\n\nprice: int = rate(1)\n";
+const withoutSources = ({ base }, suffix) => Object.fromEntries(Object.entries(base).filter(([name]) => !name.endsWith(suffix)));
+
+const REGRESSIONS = [
+  {
+    ecosystem: "rust",
+    name: "edit while the compiler runs for another check",
+    base: { ...RUST.base, "src/lib.rs": "pub mod cart;\npub mod price;\npub mod slow;\n" },
+    fresh: (seed) => ({ "src/slow.rs": slowRust(seed) }),
+    broken: rust("pub fn a(s: String) -> usize {\n    drop(s);\n    s.len()\n}"),
+    target: "src/cart.rs",
+    concurrent: true,
+    followed: true,
+    editAfter: 500,
+  },
+  {
+    ecosystem: "rust",
+    name: "edit of another file while its directory is checked",
+    base: { ...RUST.base, "src/lib.rs": "pub mod cart;\npub mod price;\npub mod slow;\n" },
+    fresh: (seed) => ({ "src/slow.rs": slowRust(seed) }),
+    broken: { "src/price.rs": RUST_PRICE.replace("net + net / 5", "let text = String::new();\n    drop(text);\n    text.len() as i64") },
+    target: ".",
+    concurrent: true,
+    editAfter: 600,
+  },
+  ...["src", "src/build", "src/dist"].map((folder) => ({
+    ecosystem: "typescript",
+    name: `edit of a closed dependency in ${folder} during a check`,
+    base: { ...withoutSources(TYPESCRIPT, ".ts"), [`${folder}/rates.ts`]: TS_RATE.fine, "src/user.ts": `import type { Slow } from "./slow";\n${TS_RATE_USER(`./${folder.slice(4)}/rates`.replace("//", "/"))}export const slow = (order: Slow): string => order;\nexport const wrong = (order: Slow): Slow | 1 => order;\n` },
+    fresh: (seed) => ({ "src/slow.ts": slowTypeScript(seed) }),
+    broken: { [`${folder}/rates.ts`]: TS_RATE.broken },
+    target: "src/user.ts",
+    concurrent: true,
+    editAfter: 100,
+  })),
+  { ecosystem: "rust", name: "workspace without git, error in a test of another crate", base: RUST_MEMBERS, broken: { "b/tests/uses.rs": '#[test]\nfn uses() {\n    let two: i64 = "2";\n    assert_eq!(b::b(), two);\n}\n' }, target: "." },
+  { ecosystem: "rust", name: "workspace without git, errors in both crates", base: RUST_MEMBERS, broken: { "a/src/lib.rs": 'pub fn a() -> i64 {\n    "1"\n}\n', "b/src/lib.rs": "pub fn b() -> i64 {\n    missing\n}\n" }, target: "." },
+  { ecosystem: "rust", name: "edit of the same size", base: { ...RUST.base, "src/price.rs": "pub fn total(net: i64) -> i64 {\n    net + 10\n}\n" }, broken: { "src/price.rs": 'pub fn total(net: i64) -> i64 {\n    net + ""\n}\n' }, target: "src/price.rs" },
+  { ecosystem: "rust", name: "error without location, log of the server delayed", base: { ...RUST.base, "src/bin/tool.rs": "fn main() {}\n" }, broken: { "src/bin/tool.rs": "#![no_std]\n#![no_main]\n" }, target: "src/cart.rs", slowLog: 2000 },
+  { ecosystem: "typescript", name: "function deleted that is still used", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/tax.ts": "export const due = tax();\n\n// Since 2026\n\nexport function tax(): number {\n  return 1;\n}\n" }, broken: { "src/tax.ts": "export const due = tax();\n" }, target: "src/tax.ts" },
+  { ecosystem: "typescript", name: "same size and time, file itself", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": "export const rate: number = 12345;\n" }, broken: { "src/rates.ts": 'export const rate: number = "123";\n' }, target: "src/rates.ts", frozen: true },
+  { ecosystem: "typescript", name: "same size and time, open dependency", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./rates") }, broken: { "src/rates.ts": TS_RATE.broken }, target: "src/user.ts", warm: ["src/rates.ts"], frozen: true },
+  { ecosystem: "typescript", name: "same size and time, closed dependency", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./rates") }, broken: { "src/rates.ts": TS_RATE.broken }, target: "src/user.ts", frozen: true },
+  { ecosystem: "typescript", name: "closed dependency", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./rates") }, broken: { "src/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
+  { ecosystem: "typescript", name: "closed dependency below a folder named build", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/build/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./build/rates") }, broken: { "src/build/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
+  { ecosystem: "typescript", name: "closed dependency below a folder named dist", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/dist/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./dist/rates") }, broken: { "src/dist/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
+  { ecosystem: "python", name: "same size and time, file itself", base: { ...withoutSources(PYTHON, ".py"), "rates.py": "rate: int = 12345\n" }, broken: { "rates.py": 'rate: int = "123"\n' }, target: "rates.py", frozen: true },
+  { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", warm: ["rates.py"], frozen: true },
+  { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", frozen: true },
+];
+
+/** Puts a `rust-analyzer` first on the path whose log arrives later than its messages. */
+function delayLog(worker, server, delay) {
+  const bin = path.join(worker.dir, "..", "slow-log");
+  fs.mkdirSync(bin);
+  const script = path.join(bin, "proxy.mjs");
+  fs.writeFileSync(
+    script,
+    `import { spawn } from "node:child_process";
+const child = spawn(${JSON.stringify(server)}, process.argv.slice(2), { stdio: ["inherit", "inherit", "pipe"], windowsHide: true });
+child.stderr.on("data", (chunk) => setTimeout(() => process.stderr.write(chunk), ${delay}));
+child.on("close", (code) => setTimeout(() => process.exit(code ?? 1), ${2 * delay}));
+`,
+  );
+  if (WINDOWS) {
+    fs.writeFileSync(path.join(bin, "rust-analyzer.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
+  } else {
+    fs.writeFileSync(path.join(bin, "rust-analyzer"), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o755 });
+  }
+  worker.env.PATH = [bin, worker.env.PATH].join(path.delimiter);
+}
+
+async function runRegression(regression, index, temp) {
+  const ecosystem = ECOSYSTEMS[regression.ecosystem];
+  if (Object.values(ecosystem.tools).some((file) => !file)) return null;
+  const { target, frozen, fresh = () => ({}) } = regression;
+  const scenario = { ...ecosystem, base: regression.base };
+  const time = frozen ? FROZEN_TIME : undefined;
+  const root = path.join(temp, `regression-${index}`);
+  fs.mkdirSync(root);
+
+  const oracle = new Worker(scenario, 98, root);
+  oracle.write(fresh(0));
+  assert.ok(!(await ecosystem.compile.call(ecosystem, oracle.dir, oracle.toolEnv)).rejected, `the compiler rejects the working code of: ${regression.name}`);
+  oracle.write({ ...fresh(0), ...regression.broken });
+  const truth = await ecosystem.compile.call(ecosystem, oracle.dir, oracle.toolEnv);
+  assert.ok(truth.rejected, `the compiler accepts: ${regression.name}`);
+  const isDirectory = target === ".";
+  const expected = new Set(truth.errors.filter(({ file }) => isDirectory || file === target).map(({ code }) => code).filter(Boolean));
+  if (frozen || regression.name.includes("same size")) {
+    for (const [name, text] of Object.entries(regression.broken)) assert.equal(text.length, regression.base[name].length, `${regression.name}: the edit changes the size`);
+  }
+
+  const worker = new Worker(scenario, index, root);
+  if (regression.slowLog) delayLog(worker, ecosystem.tools["rust-analyzer"], regression.slowLog);
+  const started = Date.now();
+  const result = { ecosystem: regression.ecosystem, regression: regression.name, answers: 0, false_clean: 0, missed_codes: 0, false_alarms: 0, complete: 0, working_not_complete: 0, examples: [] };
+  const judge = (answer, channel = "check") => {
+    const seen = interpret(channel, answer);
+    const missed = seen.complete && !seen.clean && [...expected].some((code) => !seen.codes.has(code));
+    result.answers++;
+    result.complete += Number(seen.complete);
+    result.false_clean += Number(seen.clean);
+    result.missed_codes += Number(missed);
+    if ((seen.clean || missed) && result.examples.length < 3) result.examples.push(answer.text.slice(0, 400));
+  };
+  try {
+    worker.write(fresh(0), time);
+    const deadline = Date.now() + 120_000;
+    while ((await worker.ask("check", target)).code !== 0 && Date.now() < deadline);
+    for (let round = 1; round <= ROUNDS; round++) {
+      const working = fresh(round);
+      worker.write(working, time);
+      if (regression.concurrent) {
+        const ask = async () => ({ ...(await worker.ask("check", target)), at: Date.now() });
+        // This one makes the compiler read the working code.
+        const asked = [ask()];
+        await sleep(regression.editAfter + (round % 6) * 40);
+        if (regression.followed) asked.push(ask());
+        await sleep((round % 5) * 12);
+        worker.write({ ...working, ...regression.broken }, time);
+        const edited = Date.now();
+        if (regression.followed) asked.push(ask());
+        for (const answer of await Promise.all(asked)) if (answer.at > edited + ANSWER_DELAY_MS) judge(answer);
+        continue;
+      }
+      for (const file of [...(regression.warm ?? []), target]) {
+        const seen = interpret("check", await worker.ask("check", file));
+        result.working_not_complete += Number(!seen.complete);
+        result.false_alarms += Number(seen.complete && seen.reported > 0);
+      }
+      worker.write({ ...working, ...regression.broken }, time);
+      judge(await worker.ask("check", target));
+    }
+  } finally {
+    await worker.close();
+  }
+  result.seconds = Math.round((Date.now() - started) / 1000);
+  result.pass = result.answers > 0 && result.false_clean === 0 && result.missed_codes === 0 && result.false_alarms === 0;
+  return result;
+}
+
+/** Runs `count` of the tasks at a time and returns their results in order. */
+async function inTurns(tasks, count) {
+  const results = [];
+  let next = 0;
+  const work = async () => {
+    for (let index; (index = next++) < tasks.length; ) results[index] = await tasks[index]();
+  };
+  await Promise.all(Array.from({ length: count }, work));
+  return results;
+}
+
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "fastlsp-truth-"));
-let results;
+let results = [];
+let regressions = [];
 let version;
 try {
   version = (await exec(BINARY, ["--version"], { cwd: temp, env: process.env })).stdout.trim();
   const names = opt.only.split(",");
   for (const name of names) if (!ECOSYSTEMS[name]) throw new Error(`unknown ecosystem ${name}`);
-  results = (await Promise.all(names.map((name) => runEcosystem(name, temp)))).filter(Boolean);
+  const suites = opt.suite.split(",");
+  if (suites.includes("cases")) results = (await Promise.all(names.map((name) => runEcosystem(name, temp)))).filter(Boolean);
+  if (suites.includes("regressions")) {
+    const tasks = REGRESSIONS.filter(({ ecosystem, name }) => names.includes(ecosystem) && name.includes(opt.match)).map((regression, index) => () => runRegression(regression, index, temp));
+    regressions = (await inTurns(tasks, WORKERS)).filter(Boolean);
+  }
 } finally {
   // Servers may take a moment to let go of their directories.
   try {
@@ -428,5 +639,10 @@ for (const result of results) {
     console.log(`    ${row.class.padEnd(40)} runs ${String(row.runs).padStart(3)}  false clean ${String(row.false_clean).padStart(3)}  missed ${String(row.missed_codes).padStart(3)}  complete ${String(row.complete).padStart(3)}  partial, stale or unavailable ${String(row.not_complete).padStart(3)}  median ${row.median_ms} ms`);
   }
 }
-if (opt.json) fs.writeFileSync(opt.json, `${JSON.stringify({ version, hardware: hardware(), results }, null, 2)}\n`);
-process.exitCode = results.length === 0 ? 2 : results.every(({ pass }) => pass) ? 0 : 1;
+if (regressions.length) console.log(`\nregressions (${version}): ${regressions.every(({ pass }) => pass) ? "PASS" : "FAIL"}`);
+for (const row of regressions) {
+  console.log(`  ${row.pass ? "pass" : "FAIL"}  ${`${row.ecosystem}: ${row.regression}`.padEnd(68)} answers ${String(row.answers).padStart(3)}  false clean ${String(row.false_clean).padStart(3)}  missed ${String(row.missed_codes).padStart(3)}  complete ${String(row.complete).padStart(3)}  false alarms ${row.false_alarms}  working code not complete ${row.working_not_complete}  ${row.seconds} s`);
+}
+if (opt.json) fs.writeFileSync(opt.json, `${JSON.stringify({ version, hardware: hardware(), results, regressions }, null, 2)}\n`);
+const outcomes = [...results, ...regressions];
+process.exitCode = outcomes.length === 0 ? 2 : outcomes.every(({ pass }) => pass) ? 0 : 1;

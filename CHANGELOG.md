@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Every result of `check` and `hook` states its status, `complete`, `partial`, `stale` or `unavailable`, and the scope it covers. Only `complete` is ever called clean. JSON output has the fields `status`, `reason` and `scope`.
 - `check` mentions errors in other files of a Rust workspace, such as callers of a changed function. JSON output has `errors_elsewhere` and `first_error_elsewhere`.
-- `scripts/truth-harness.mjs` compares `check` and `hook` with `cargo check`, `tsc` and `pyright`, by class of error.
+- `scripts/truth-harness.mjs` compares `check` and `hook` with `cargo check`, `tsc` and `pyright`, by class of error, and repeats situations that once led to a false clean.
 
 ### Changed
 
@@ -27,7 +27,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A broken `Cargo.toml`, `tsconfig.json` (including the files it extends) or Pyright configuration is reported instead of being ignored.
 - Compiler errors without a location in the project make a Rust result `partial` instead of being dropped.
 - Python and Go files are analyzed again after a change in a file they import.
-- Changes below directories named `build` or `dist` are noticed if the project itself is inside of such a directory, and for Rust, Go and Python sources also inside the project.
+- A Rust check never uses a compiler run that began before the latest edit was read, and a check starts over if a source file changes before it is done.
+- In a Cargo workspace outside of a git repository, `check` on a directory reports the errors of all packages instead of only the first one.
+- Edits that keep the size and modification time of a file are noticed.
+- With `vtsls`, the end of a TypeScript or JavaScript file that became shorter no longer stays in effect. It could cause errors that do not exist, and hide that a function still in use was deleted.
+- An edit of a `tsconfig.json` or `jsconfig.json` restarts the TypeScript server, which could otherwise keep an old or unfinished version of a file that it extends. After edits of other JSON files, a check gives the server half a second to notice them.
+- Compiler errors without a location are no longer missed when the log of `rust-analyzer` arrives late.
+- Changes below directories named `build` or `dist` are noticed if the project itself is inside of such a directory, and for Rust, Go, Python and TypeScript sources also inside the project.
 - The end-to-end tests no longer stop the daemon of the user.
 
 ## [0.7.1] - 2026-12-25

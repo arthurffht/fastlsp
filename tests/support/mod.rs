@@ -14,7 +14,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use fastlsp::daemon::logger::FileLogger;
@@ -746,6 +746,12 @@ pub mod fake_server {
                     self.await_signal("finish-symbols");
                     respond(id, json!([]));
                 }
+                "$/fastlsp/barrier" if self.behavior == "compiles" => {
+                    let request =
+                        format!("Request {{ id: RequestId(I32({id})), method: {method:?}");
+                    write_log(&self.state, format!("ERROR unknown request: {request}"));
+                    respond(id, Value::Null);
+                }
                 _ if !id.is_null() => respond(id, Value::Null),
                 _ => {}
             }
@@ -753,6 +759,14 @@ pub mod fake_server {
 
         /// The files in the workspace that contain the word `broken`, and what is wrong.
         fn errors(&self) -> Vec<(String, String)> {
+            let broken = self.files_with("broken").into_iter();
+            broken
+                .map(|name| (name.clone(), format!("{name} is broken")))
+                .collect()
+        }
+
+        /// The source files directly in the workspace that contain `word`.
+        fn files_with(&self, word: &str) -> Vec<String> {
             let root = self.state.ancestors().nth(2).expect("workspace root");
             let mut found: Vec<_> = fs::read_dir(root)
                 .expect("list workspace")
@@ -761,8 +775,7 @@ pub mod fake_server {
                     let name = entry.file_name().into_string().ok()?;
                     let text = fs::read_to_string(entry.path()).ok()?;
                     let is_source = name.ends_with(".rs") || name.ends_with(".ts");
-                    (is_source && text.contains("broken"))
-                        .then(|| (name.clone(), format!("{name} is broken")))
+                    (is_source && text.contains(word)).then_some(name)
                 })
                 .collect();
             found.sort();
@@ -771,11 +784,27 @@ pub mod fake_server {
 
         /// Reads the files like a compiler started now would, and reports a while later. The
         /// test can keep it from finishing with `hold-compiler`.
+        ///
+        /// What the compiler says about files with the word `unlocated` is only in the log. This
+        /// arrives long after the end of the run with `late-log`, and never with `no-log`. With
+        /// `silent-run`, it starts with a run that is not announced.
         fn run_compiler(&self) {
             let root = self.state.ancestors().nth(2).expect("workspace root");
             let root = fastlsp::lsp::uri::path_to_uri(root).expect("workspace URI");
             let errors = self.errors();
             let held = self.state.join("hold-compiler").exists();
+            let started = "did restart flycheck origin=Cargo".to_string();
+            let finished = "flycheck finished flycheck_id=0".to_string();
+            let mut log = Vec::new();
+            if fs::remove_file(self.state.join("silent-run")).is_ok() {
+                log.extend([started.clone(), finished.clone()]);
+            }
+            log.push(started);
+            log.extend(self.files_with("unlocated").iter().map(|name| {
+                format!("diagnostic received flycheck_id=0 {name} is unlocated package_id=\"demo\"")
+            }));
+            log.push(finished);
+            let state = self.state.clone();
             compiler_progress("begin");
             std::thread::spawn(move || {
                 std::thread::sleep(PUSH_DELAY);
@@ -793,6 +822,9 @@ pub mod fake_server {
                         "textDocument/publishDiagnostics",
                         json!({ "uri": uri, "diagnostics": found }),
                     );
+                }
+                for line in &log {
+                    write_log(&state, format!("DEBUG {line}"));
                 }
                 compiler_progress("end");
             });
@@ -930,6 +962,28 @@ pub mod fake_server {
             "$/progress",
             json!({ "token": "index", "value": { "kind": kind, "title": "Indexing" } }),
         );
+    }
+
+    /// Logs like `rust-analyzer`, always in this order. Every line is late with `late-log`, and
+    /// none appears with `no-log`.
+    fn write_log(state: &Path, line: String) {
+        static LINES: OnceLock<mpsc::Sender<(Instant, String)>> = OnceLock::new();
+        if state.join("no-log").exists() {
+            return;
+        }
+        let lines = LINES.get_or_init(|| {
+            let (lines, queue) = mpsc::channel::<(Instant, String)>();
+            std::thread::spawn(move || {
+                for (due, line) in queue {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    eprintln!("{line}");
+                }
+            });
+            lines
+        });
+        let late = state.join("late-log").exists();
+        let delay = if late { 3 * PUSH_DELAY } else { Duration::ZERO };
+        lines.send((Instant::now() + delay, line)).expect("log");
     }
 
     fn compiler_progress(kind: &str) {

@@ -1,5 +1,6 @@
 //! RPC dispatch and the handlers behind each daemon method.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -11,8 +12,10 @@ use serde_json::{json, Value};
 use super::documents::SyncedDocument;
 use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
+use super::session::{run_blocking, WorkspaceSession};
 use super::{lock, DaemonState};
 use crate::daemon::root::{is_path_within_root, Language};
+use crate::daemon::sync::ContentId;
 use crate::error::{DaemonError, FastLspError, Result};
 use crate::ipc::{
     ipc_endpoint_display, measure_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
@@ -137,54 +140,56 @@ impl DaemonState {
         // The operating system reports a change a moment after it was made.
         tokio::time::sleep(WATCHER_DELAY).await;
 
+        let started = Instant::now();
         let mut attempt = 0;
+        let mut known_changes = HashMap::new();
         loop {
             attempt += 1;
-            let requested_at = Instant::now();
+            let document = self.sync_requested_file(req).await?;
+            // Only now, because the file may have been edited until it was read.
+            let synced_at = Instant::now();
             let SyncedDocument {
                 session,
-                path,
                 uri,
                 snapshot,
                 ..
-            } = self.sync_requested_file(req).await?;
+            } = &document;
             let client = &session.client;
+            session.wait_for_config_reload().await;
 
             let target = DiagnosticsTarget {
-                uri: &uri,
+                uri,
                 version: snapshot.version,
                 push_baseline: snapshot.push_baseline,
                 sent_at: snapshot.sent_at,
-                requested_at,
+                synced_at,
                 workspace_wide,
             };
             let wait = self.config.wait_limits.for_diagnostics(client.language());
-            let mut verdict = client.settle_diagnostics(&target, &wait).await?;
-
-            if verdict.is_complete() {
-                let is_rust = client.language() == Language::Rust;
-                // The compiler reads all files itself, so only a change of the requested file
-                // since then matters.
-                let changed = !session.documents.lock().await.is_current(&path)
-                    || (!is_rust && session.has_unsent_changes());
-                if changed && attempt < MAX_CHECK_ATTEMPTS {
-                    continue;
-                }
-                if changed {
-                    verdict = Verdict::stale("files kept changing during the check");
-                } else if !is_rust && !session.watches_files() {
-                    verdict = Verdict::stale(
-                        "changes of other files go unnoticed because they cannot be watched",
-                    );
-                }
-            }
-
+            let settled = client.settle_diagnostics(&target, &wait).await?;
             let query = match &directory {
                 Some(directory) => QueryTarget::Directory(directory),
                 None if workspace_wide => QueryTarget::Workspace,
-                None => QueryTarget::File(&uri),
+                None => QueryTarget::File(uri),
             };
-            let summary = summarize(client, query, verdict)?;
+            let mut summary = summarize(client, query, settled.verdict.clone())?;
+
+            if summary.is_complete() {
+                // Looks for edits after reading the diagnostics, so that none in between is missed.
+                let changed =
+                    has_changed(&document, &mut known_changes).await || !settled.is_current(client);
+                if changed && attempt < MAX_CHECK_ATTEMPTS && started.elapsed() < wait.cold_start {
+                    continue;
+                }
+                if changed {
+                    summary.set_verdict(Verdict::stale("files kept changing during the check"));
+                } else if client.language() != Language::Rust && !session.watches_files() {
+                    // The Rust compiler reads all files itself, others may work with old ones.
+                    summary.set_verdict(Verdict::stale(
+                        "changes of other files go unnoticed because they cannot be watched",
+                    ));
+                }
+            }
             return Ok(serde_json::to_value(summary)?);
         }
     }
@@ -283,6 +288,39 @@ impl DaemonState {
         )
         .await
     }
+}
+
+/// Returns true if the document or anything else that may matter was edited since it was synced.
+///
+/// `known` contains the changes found by earlier calls for the same request. A build script may
+/// write the same source files in every compiler run, which is only a change the first time.
+async fn has_changed(
+    document: &SyncedDocument,
+    known: &mut HashMap<PathBuf, Option<ContentId>>,
+) -> bool {
+    let session: &WorkspaceSession = &document.session;
+    let documents = session.documents.lock().await;
+    if session.is_config_outdated() {
+        return true;
+    }
+    // Another request may have sent an edit in the meantime, so that nothing is unsent.
+    let mut changed = !documents.is_current(&document.path, &document.snapshot)
+        || documents.edits() != document.edits;
+    let Some(unsent) = session.unsent_changes(&documents) else {
+        return true;
+    };
+    drop(documents);
+    let read = run_blocking(move || {
+        let read = |path: PathBuf| (ContentId::of_file(&path), path);
+        Ok(unsent.into_iter().map(read).collect::<Vec<_>>())
+    });
+    let Ok(contents) = read.await else {
+        return true;
+    };
+    for (content, path) in contents {
+        changed |= known.insert(path, content) != Some(content);
+    }
+    changed
 }
 
 /// Collects the diagnostics for `target` and takes into account what errors in other files mean
